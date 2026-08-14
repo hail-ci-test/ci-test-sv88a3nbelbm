@@ -1,0 +1,15 @@
+ARG BASE_IMAGE={{ hail_ubuntu_image.image }}
+FROM $BASE_IMAGE
+
+RUN hail-apt-get-install \
+    git \
+    htop \
+    unzip bzip2 zip tar \
+    xsltproc pandoc \
+    openjdk-11-jdk-headless \
+    liblapack3 \
+    liblz4-dev \
+    cmake
+
+RUN hail-apt-get-install maven
+RUN hail-pip-install build

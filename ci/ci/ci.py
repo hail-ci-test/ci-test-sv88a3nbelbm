@@ -1,0 +1,1525 @@
+import asyncio
+import concurrent.futures
+import json
+import logging
+import os
+import traceback
+from collections import defaultdict
+from contextlib import AsyncExitStack
+from datetime import timezone
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple, TypedDict, Union
+
+import aiohttp_session  # type: ignore
+import gidgethub
+import kubernetes_asyncio
+import kubernetes_asyncio.client
+import kubernetes_asyncio.config
+import yaml
+from aiohttp import ClientError, web
+from dateutil.parser import isoparse
+from gidgethub import aiohttp as gh_aiohttp
+from gidgethub import routing as gh_routing
+from gidgethub import sansio as gh_sansio
+from prometheus_async.aio.web import server_stats  # type: ignore
+
+from gear import (
+    AuthServiceAuthenticator,
+    CommonAiohttpAppKeys,
+    Database,
+    SystemPermission,
+    UserData,
+    check_csrf_token,
+    json_request,
+    json_response,
+    monitor_endpoints_middleware,
+    setup_aiohttp_session,
+    version_response,
+)
+from gear.profiling import install_profiler_if_requested
+from hailtop import __version__, aiotools, httpx, uvloopx
+from hailtop.auth import hail_credentials
+from hailtop.batch_client.aioclient import Batch, BatchClient
+from hailtop.config import get_deploy_config
+from hailtop.hail_logging import AccessLogger
+from hailtop.utils import collect_aiter, humanize_timedelta_msecs, periodically_call, retry_transient_errors
+from web_common import (
+    render_template,
+    set_message,
+    setup_aiohttp_jinja2,
+    setup_common_static_routes,
+    web_security_headers,
+    web_security_headers_inline_styles,
+    web_security_headers_swagger,
+)
+
+from .constants import AUTHORIZED_USERS, TEAMS, User
+from .environment import CLOUD, DEFAULT_NAMESPACE, DOMAIN, STORAGE_URI
+from .envoy import Service, create_cds_response, create_rds_response
+from .github import PR, WIP, FQBranch, MergeFailureBatch, Repo, UnwatchedBranch, WatchedBranch, select_random_teammate
+from .utils import gcp_logging_queries
+
+with open(os.environ.get('HAIL_CI_OAUTH_TOKEN', 'oauth-token/oauth-token'), 'r', encoding='utf-8') as f:
+    oauth_token = f.read().strip()
+
+log = logging.getLogger('ci')
+
+CI_ROOT = os.path.dirname(__file__)
+
+deploy_config = get_deploy_config()
+
+watched_branches: List[WatchedBranch] = []
+
+routes = web.RouteTableDef()
+
+auth = AuthServiceAuthenticator()
+
+
+class PRConfig(TypedDict):
+    number: int
+    title: str
+    batch_id: Optional[int]
+    build_state: Optional[str]
+    gh_statuses: Dict[str, str]
+    source_branch_name: str
+    review_state: Optional[str]
+    author: str
+    assignees: Set[str]
+    reviewers: Set[str]
+    labels: Set[str]
+    out_of_date: bool
+
+
+async def pr_config(app: web.Application, pr: PR) -> PRConfig:
+    batch_id = pr.batch.id if pr.batch and isinstance(pr.batch, Batch) else None
+    build_state = pr.build_state if await pr.authorized(app[AppKeys.DB]) else 'unauthorized'
+    if build_state is None and batch_id is not None:
+        build_state = 'building'
+    return {
+        'number': pr.number,
+        'title': pr.title,
+        # FIXME generate links to the merge log
+        'batch_id': batch_id,
+        'build_state': build_state,
+        'gh_statuses': {k: v.value for k, v in pr.last_known_github_status.items()},
+        'source_branch_name': pr.source_branch.name,
+        'review_state': pr.review_state,
+        'author': pr.author,
+        'assignees': pr.assignees,
+        'reviewers': pr.reviewers,
+        'labels': pr.labels,
+        'out_of_date': pr.build_state in ['failure', 'success', None] and not pr.is_up_to_date(),
+    }
+
+
+class WatchedBranchConfig(TypedDict):
+    index: int
+    branch: str
+    sha: Optional[str]
+    deploy_batch_id: Optional[int]
+    deploy_state: Optional[str]
+    repo: str
+    prs: List[PRConfig]
+    gh_status_names: Set[str]
+    merge_candidate: Optional[str]
+
+
+async def watched_branch_config(app: web.Application, wb: WatchedBranch, index: int) -> WatchedBranchConfig:
+    if wb.prs:
+        pr_configs = [await pr_config(app, pr) for pr in wb.prs.values()]
+    else:
+        pr_configs = []
+    # FIXME recent deploy history
+    gh_status_names = {k for pr in pr_configs for k in pr['gh_statuses'].keys()}
+    return {
+        'index': index,
+        'branch': wb.branch.short_str(),
+        'sha': wb.sha,
+        # FIXME generate links to the merge log
+        'deploy_batch_id': wb.deploy_batch.id if wb.deploy_batch and isinstance(wb.deploy_batch, Batch) else None,
+        'deploy_state': wb.deploy_state,
+        'repo': wb.branch.repo.short_str(),
+        'prs': pr_configs,
+        'gh_status_names': gh_status_names,
+        'merge_candidate': wb.merge_candidate.short_str() if wb.merge_candidate else None,
+    }
+
+
+@routes.get('')
+@routes.get('/')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+async def index(request: web.Request, userdata: UserData) -> web.Response:
+    wb_configs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+    page_context = {
+        'watched_branches': wb_configs,
+        'frozen_merge_deploy': request.app[AppKeys.FROZEN_MERGE_DEPLOY],
+    }
+    return await render_template('ci', request, userdata, 'index.html', page_context)
+
+
+def wb_and_pr_from_request(request: web.Request) -> Tuple[WatchedBranch, PR]:
+    watched_branch_index = int(request.match_info['watched_branch_index'])
+    pr_number = int(request.match_info['pr_number'])
+
+    if watched_branch_index < 0 or watched_branch_index >= len(watched_branches):
+        raise web.HTTPNotFound()
+    wb = watched_branches[watched_branch_index]
+
+    if not wb.prs or pr_number not in wb.prs:
+        raise web.HTTPNotFound()
+    return wb, wb.prs[pr_number]
+
+
+def _wb_by_branch(branch_name: str) -> WatchedBranch:
+    for wb in watched_branches:
+        if wb.branch.name == branch_name:
+            return wb
+    raise web.HTTPNotFound()
+
+
+def filter_jobs(jobs):
+    filtered: Dict[str, list] = {
+        state: []
+        # the order of this list is the order in which the states will be displayed on the page
+        for state in ["failed", "error", "cancelled", "running", "pending", "ready", "creating", "success"]
+    }
+    for job in jobs:
+        filtered[job["state"].lower()].append(job)
+    return {"jobs": filtered}
+
+
+async def _populate_batch_context(page_context: Dict[str, Any], batch: Batch) -> None:
+    status = await batch.last_known_status()
+    jobs = await collect_aiter(batch.jobs())
+    for j in jobs:
+        j['duration'] = humanize_timedelta_msecs(j['duration'])  # type: ignore
+    page_context['batch'] = status
+    page_context.update(filter_jobs(jobs))
+    artifacts_uri = f'{STORAGE_URI}/build/{batch.attributes["token"]}'
+    page_context['artifacts_uri'] = artifacts_uri
+    page_context['artifacts_url'] = storage_uri_to_url(artifacts_uri)
+    if CLOUD == 'gcp':
+        start_time = status['time_created']
+        end_time = status['time_completed']
+        assert start_time is not None
+        page_context['logging_queries'] = gcp_logging_queries(batch.attributes['namespace'], start_time, end_time)
+    else:
+        page_context['logging_queries'] = None
+
+
+async def _active_pr_json(wb: WatchedBranch, pr: PR) -> dict:
+    _do_not_merge = frozenset(('WIP', 'stacked PR'))
+    deploy_batch = wb.deploy_batch
+    blocking_deploy_batch_id = (
+        deploy_batch.id if deploy_batch and isinstance(deploy_batch, Batch) and wb.deploy_state is None else None
+    )
+    batch = pr.batch
+    batch_summary = None
+    if batch and isinstance(batch, Batch):
+        status = await batch.last_known_status()
+        batch_summary = {
+            'id': batch.id,
+            'state': status.get('state'),
+            'cost': status.get('cost'),
+            'artifacts_uri': f'{STORAGE_URI}/build/{batch.attributes["token"]}',
+        }
+    return {
+        'review_approved': pr.review_state == 'approved',
+        'checks_all_pass': len(pr.last_known_github_status) > 0 and pr.build_succeeding_on_all_platforms(),
+        'is_up_to_date': pr.is_up_to_date(),
+        'blocking_labels': [label for label in pr.labels if label in ('WIP', 'stacked PR')],
+        'is_mergeable': pr.is_mergeable(),
+        'prs_ahead_in_queue': [
+            {'number': p.number, 'title': p.title, 'is_merge_candidate': p is wb.merge_candidate}
+            for p in wb.prs_in_merge_priority_order()
+            if p.number != pr.number
+            and p.merge_priority() > pr.merge_priority()
+            and p.review_state == 'approved'
+            and not any(label in _do_not_merge for label in p.labels)
+            and not p.build_failed_on_at_least_one_platform()
+        ],
+        'is_merge_candidate': wb.merge_candidate is not None and wb.merge_candidate.number == pr.number,
+        'blocking_deploy_batch_id': blocking_deploy_batch_id,
+        'batch': batch_summary,
+    }
+
+
+async def _populate_active_pr_context(
+    page_context: Dict[str, Any], wb: WatchedBranch, pr_number: int, db: Database
+) -> None:
+    pr = wb.prs[pr_number]
+    page_context['pr'] = pr
+    page_context['active_pr'] = True
+    page_context['pr_authorized'] = await pr.authorized(db)
+    page_context['build_failing'] = pr.build_failed_on_at_least_one_platform()
+
+    active_data = await _active_pr_json(wb, pr)
+    page_context.update(active_data)
+    page_context.pop('batch', None)
+
+    batch = pr.batch
+    if batch:
+        if isinstance(batch, Batch):
+            await _populate_batch_context(page_context, batch)
+        else:
+            page_context['exception'] = '\n'.join(
+                traceback.format_exception(None, batch.exception, batch.exception.__traceback__)
+            )
+
+
+async def _populate_historical_pr_context(
+    page_context: Dict[str, Any], gh_client: gh_aiohttp.GitHubAPI, wb: WatchedBranch, pr_number: int
+) -> None:
+    try:
+        gh_pr = await gh_client.getitem(f'/repos/{wb.branch.repo.short_str()}/pulls/{pr_number}')
+        page_context['pr'] = {
+            'title': gh_pr['title'],
+            'number': gh_pr['number'],
+            'labels': [label['name'] for label in gh_pr.get('labels', [])],
+            'merged': gh_pr['merged'],
+            'merge_commit_sha': gh_pr.get('merge_commit_sha') if gh_pr['merged'] else None,
+        }
+    except gidgethub.HTTPException as e:
+        if e.status_code == 404:
+            raise web.HTTPNotFound()
+        log.warning(f'GitHub API error fetching PR {pr_number}: {e}')
+        page_context['pr'] = {'title': '', 'number': pr_number, 'labels': [], 'merged': None}
+    except ClientError as e:
+        log.warning(f'GitHub connectivity error fetching PR {pr_number}: {e}')
+        page_context['pr'] = {'title': '', 'number': pr_number, 'labels': [], 'merged': None}
+    page_context['active_pr'] = False
+
+
+@routes.get('/watched_branches/{watched_branch_index}/pr/{pr_number}')
+@web_security_headers_inline_styles
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+async def get_pr(request: web.Request, userdata: UserData) -> web.Response:
+    watched_branch_index = int(request.match_info['watched_branch_index'])
+    pr_number = int(request.match_info['pr_number'])
+
+    if watched_branch_index < 0 or watched_branch_index >= len(watched_branches):
+        raise web.HTTPNotFound()
+    wb = watched_branches[watched_branch_index]
+
+    page_context: Dict[str, Any] = {'repo': wb.branch.repo.short_str(), 'wb': wb}
+
+    if wb.prs and pr_number in wb.prs:
+        await _populate_active_pr_context(page_context, wb, pr_number, request.app[AppKeys.DB])
+    else:
+        await _populate_historical_pr_context(page_context, request.app[AppKeys.GH_CLIENT], wb, pr_number)
+
+    batch_client = request.app[AppKeys.BATCH_CLIENT]
+    batches = sorted(
+        [
+            b
+            async for b in batch_client.list_batches(
+                f'test=1 pr={pr_number} target_branch={wb.branch.short_str()} user:ci'
+            )
+        ],
+        key=lambda b: b.id,
+        reverse=True,
+    )
+    if not page_context['active_pr'] and batches:
+        await _populate_batch_context(page_context, batches[0])
+    page_context['history'] = [await b.last_known_status() for b in batches]
+
+    deploy_batches = []
+    pr_data = page_context.get('pr')
+    if (
+        not page_context['active_pr']
+        and isinstance(pr_data, dict)
+        and pr_data.get('merged')
+        and pr_data.get('merge_commit_sha')
+    ):
+        merge_commit_sha = pr_data['merge_commit_sha']
+        deploy_batches = sorted(
+            [
+                b
+                async for b in batch_client.list_batches(
+                    f'deploy=1 target_branch={wb.branch.short_str()} sha={merge_commit_sha} user:ci'
+                )
+            ],
+            key=lambda b: b.id,
+            reverse=True,
+        )
+    page_context['deploy_batches'] = [await b.last_known_status() for b in deploy_batches]
+
+    return await render_template('ci', request, userdata, 'pr.html', page_context)
+
+
+def storage_uri_to_url(uri: str) -> str:
+    if uri.startswith('gs://'):
+        path = uri.removeprefix('gs://')
+        return f'https://console.cloud.google.com/storage/browser/{path}'
+    return uri
+
+
+async def _retry_pr_core(
+    wb: WatchedBranch, pr: PR, app: web.Application, username: str, tactical: bool = False
+) -> Optional[str]:
+    """Executes the retry logic. Returns an error message on failure, None on success."""
+    if pr.batch is None:
+        log.info(f'retry cannot be requested for PR #{pr.number} because it has no batch')
+        return 'Retry cannot be requested because this PR has no batch.'
+
+    if isinstance(pr.batch, MergeFailureBatch):
+        log.info(f'retry cannot be requested for PR #{pr.number} because it was a merge failure')
+        return 'Retry cannot be requested because this PR had a merge failure.'
+
+    batch_id = pr.batch.id
+    db = app[AppKeys.DB]
+
+    async for job in pr.batch.jobs():
+        if job['state'] in ('Failed', 'Error'):
+            await db.execute_insertone(
+                '''INSERT INTO retried_tests
+                   (batch_id, job_id, job_name, state, exit_code, pr_number, target_branch, source_branch, source_sha, retried_by)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)''',
+                (
+                    job['batch_id'],
+                    job['job_id'],
+                    job.get('name'),
+                    job['state'],
+                    job.get('exit_code'),
+                    pr.number,
+                    wb.branch.short_str(),
+                    pr.source_branch.name,
+                    pr.source_sha,
+                    username,
+                ),
+            )
+
+    await db.execute_insertone('INSERT INTO invalidated_batches (batch_id) VALUES (%s);', batch_id)
+    pr.tactical = tactical
+    pr.pending_build_reason = f'{"tactical " if tactical else ""}retry by {username}'
+    pr.batch = None
+    pr.set_build_state(None)
+    await wb.notify_batch_changed(
+        db, app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
+    )
+    log.info(f'retry requested for PR: {pr.number}')
+    return None
+
+
+async def retry_pr(wb: WatchedBranch, pr: PR, request: web.Request, userdata: UserData):
+    session = await aiohttp_session.get_session(request)
+    post_data = await request.post()
+    tactical = post_data.get('tactical') == 'true'
+    error = await _retry_pr_core(wb, pr, request.app, userdata['username'], tactical=tactical)
+    if error:
+        set_message(session, error, 'error')
+    else:
+        set_message(session, f'{"Tactical retry" if tactical else "Retry"} requested for PR #{pr.number}.', 'info')
+
+
+@routes.post('/watched_branches/{watched_branch_index}/pr/{pr_number}/retry')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def post_retry_pr(request: web.Request, userdata: UserData) -> NoReturn:
+    wb, pr = wb_and_pr_from_request(request)
+
+    await asyncio.shield(retry_pr(wb, pr, request, userdata))
+    raise web.HTTPFound(deploy_config.external_url('ci', f'/watched_branches/{wb.index}/pr/{pr.number}'))
+
+
+@routes.get('/batches')
+async def get_batches(request: web.Request) -> NoReturn:
+    raise web.HTTPFound(deploy_config.external_url('batch', '/batches'))
+
+
+@routes.get('/batches/{batch_id}')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+async def get_batch(request: web.Request, _: UserData):
+    batch_id = int(request.match_info['batch_id'])
+    batch_client = request.app[AppKeys.BATCH_CLIENT]
+    pr_url = None
+    try:
+        b = await batch_client.get_batch(batch_id)
+        attrs = b.attributes
+        if 'target_branch' in attrs and 'pr' in attrs:
+            pr_number = int(attrs['pr'])
+            branch = attrs['target_branch']
+            wbs = [wb for wb in watched_branches if wb.branch.short_str() == branch]
+            if wbs and wbs[0].prs and pr_number in wbs[0].prs:
+                pr_url = deploy_config.external_url('ci', f'/watched_branches/{wbs[0].index}/pr/{pr_number}')
+    except Exception:  # pylint: disable=broad-except
+        log.warning(f'Failed to look up batch {batch_id} for PR redirect; falling back to batch page', exc_info=True)
+    raise web.HTTPFound(pr_url or deploy_config.external_url('batch', f'/batches/{batch_id}'))
+
+
+def filter_wbs(wbs: List[WatchedBranchConfig], pred: Callable[[PRConfig], bool]):
+    return [{**wb, 'prs': [pr for pr in wb['prs'] if pred(pr)]} for wb in wbs]
+
+
+def is_pr_author(gh_username: str, pr_config: PRConfig) -> bool:
+    return gh_username == pr_config['author']
+
+
+def is_pr_reviewer(gh_username: str, pr_config: PRConfig) -> bool:
+    return gh_username in pr_config['assignees'] or gh_username in pr_config['reviewers']
+
+
+def pr_requires_action(gh_username: str, pr_config: PRConfig) -> bool:
+    build_state = pr_config['build_state']
+    review_state = pr_config['review_state']
+    return (
+        is_pr_author(gh_username, pr_config)
+        and (build_state == 'failure' or review_state == 'changes_requested' or WIP in pr_config['labels'])
+    ) or (is_pr_reviewer(gh_username, pr_config) and review_state == 'pending')
+
+
+@routes.get('/me')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+async def get_user(request: web.Request, userdata: UserData) -> web.Response:
+    for authorized_user in AUTHORIZED_USERS:
+        if authorized_user.hail_username == userdata['username']:
+            user = authorized_user
+            break
+    else:
+        raise web.HTTPForbidden()
+
+    wbs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+    pr_wbs = filter_wbs(wbs, lambda pr: is_pr_author(user.gh_username, pr))
+    review_wbs = filter_wbs(wbs, lambda pr: is_pr_reviewer(user.gh_username, pr))
+    actionable_wbs = filter_wbs(wbs, lambda pr: pr_requires_action(user.gh_username, pr))
+
+    batch_client = request.app[AppKeys.BATCH_CLIENT]
+    dev_deploys = batch_client.list_batches(f'user={user.hail_username} dev_deploy=1', limit=10)
+    dev_deploys = sorted([b async for b in dev_deploys], key=lambda b: b.id, reverse=True)
+
+    team_random_member = {team: select_random_teammate(team).gh_username for team in TEAMS}
+
+    page_context = {
+        'username': user.hail_username,
+        'gh_username': user.gh_username,
+        'pr_wbs': pr_wbs,
+        'review_wbs': review_wbs,
+        'actionable_wbs': actionable_wbs,
+        'team_member': team_random_member,
+        'dev_deploys': [await b.last_known_status() for b in dev_deploys],
+    }
+    return await render_template('ci', request, userdata, 'user.html', page_context)
+
+
+@routes.post('/authorize_source_sha')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def post_authorized_source_sha(request: web.Request, _) -> NoReturn:
+    app = request.app
+    db = app[AppKeys.DB]
+    post = await request.post()
+    sha = str(post['sha']).strip()
+    await db.execute_insertone('INSERT INTO authorized_shas (sha) VALUES (%s);', sha)
+    log.info(f'authorized sha: {sha}')
+    session = await aiohttp_session.get_session(request)
+    set_message(session, f'SHA {sha} authorized.', 'info')
+    raise web.HTTPFound(deploy_config.external_url('ci', '/'))
+
+
+@routes.get('/healthcheck')
+async def healthcheck(_) -> web.Response:
+    return web.Response(status=200)
+
+
+@routes.get('/swagger')
+@web_security_headers_swagger
+async def swagger(request):
+    """UI for exploring the API documentation."""
+    page_context = {'service': 'ci', 'base_path': deploy_config.base_path('ci')}
+    return await render_template('ci', request, None, 'swagger/index.html', page_context)
+
+
+@routes.get('/openapi.yaml')
+@web_security_headers
+async def openapi(request):
+    """OpenAPI specification for the CI service."""
+    page_context = {'base_path': deploy_config.base_path('ci'), 'spec_version': __version__}
+    return await render_template('ci', request, None, 'openapi.yaml', page_context)
+
+
+gh_router = gh_routing.Router()
+
+
+@gh_router.register('pull_request')
+async def pull_request_callback(event):
+    gh_pr = event.data['pull_request']
+    number = gh_pr['number']
+    target_branch = FQBranch.from_gh_json(gh_pr['base'])
+    for wb in watched_branches:
+        if (wb.prs and number in wb.prs) or (wb.branch == target_branch):
+            app: web.Application = event.app
+            await wb.notify_github_changed(
+                app[AppKeys.DB], app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
+            )
+
+
+@gh_router.register('push')
+async def push_callback(event):
+    data = event.data
+    ref = data['ref']
+    if ref.startswith('refs/heads/'):
+        branch_name = ref.removeprefix('refs/heads/')
+        branch = FQBranch(Repo.from_gh_json(data['repository']), branch_name)
+        for wb in watched_branches:
+            if wb.branch == branch:
+                app: web.Application = event.app
+                await wb.notify_github_changed(
+                    app[AppKeys.DB], app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
+                )
+
+
+@gh_router.register('pull_request_review')
+async def pull_request_review_callback(event):
+    gh_pr = event.data['pull_request']
+    number = gh_pr['number']
+    for wb in watched_branches:
+        if number in wb.prs:
+            app: web.Application = event.app
+            await wb.notify_github_changed(
+                app[AppKeys.DB], app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
+            )
+
+
+async def github_callback_handler(request: web.Request):
+    event = gh_sansio.Event.from_http(request.headers, await request.read())
+    event.app = request.app  # type: ignore
+    await gh_router.dispatch(event)
+
+
+@routes.post('/github_callback')
+async def github_callback(request: web.Request):
+    await asyncio.shield(github_callback_handler(request))
+    return web.Response(status=200)
+
+
+async def remove_namespace_from_db(db: Database, namespace: str):
+    assert namespace != 'default'
+    await db.just_execute(
+        'DELETE FROM active_namespaces WHERE namespace = %s',
+        (namespace,),
+    )
+
+
+async def batch_callback_handler(request: web.Request):
+    app = request.app
+    db = app[AppKeys.DB]
+    params = await json_request(request)
+    log.info(f'batch callback {params}')
+    attrs = params.get('attributes')
+    if attrs:
+        target_branch = attrs.get('target_branch')
+        if target_branch:
+            for wb in watched_branches:
+                if wb.branch.short_str() == target_branch:
+                    log.info(f'watched_branch {wb.branch.short_str()} notify batch changed')
+
+                    if 'test' in attrs and params['complete']:
+                        assert 'deploy' not in attrs
+                        assert 'dev' not in attrs
+                        namespace = attrs['namespace']
+                        if DEFAULT_NAMESPACE == 'default':
+                            await remove_namespace_from_db(db, namespace)
+
+                    await wb.notify_batch_changed(
+                        db, app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
+                    )
+
+
+@routes.get('/api/v1alpha/version')
+@auth.maybe_authenticated_user
+async def get_version(_, userdata: Optional[UserData]) -> web.Response:
+    return version_response(userdata)
+
+
+@routes.get('/api/v1alpha/deploy_status')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def deploy_status(request: web.Request, _) -> web.Response:
+    batch_client = request.app[AppKeys.BATCH_CLIENT]
+
+    async def get_failure_information(batch: Union[Batch, MergeFailureBatch]) -> Any:
+        if isinstance(batch, MergeFailureBatch):
+            exc = batch.exception
+            return traceback.format_exception(type(exc), value=exc, tb=exc.__traceback__)
+        jobs = await collect_aiter(batch.jobs())
+
+        async def fetch_job_and_log(j):
+            full_job = await batch_client.get_job(j['batch_id'], j['job_id'])
+            log = await full_job.log()
+            status = await full_job.status()
+            return {**status, 'log': log}
+
+        return await asyncio.gather(*[fetch_job_and_log(j) for j in jobs if j['state'] in ('Error', 'Failed')])
+
+    async def wb_config(wb: WatchedBranch) -> Dict[str, Any]:
+        if wb.deploy_state in ('failure', 'checkout_failure'):
+            assert wb.deploy_batch is not None
+            failure_information = await get_failure_information(wb.deploy_batch)
+        else:
+            failure_information = None
+        return {
+            'branch': wb.branch.short_str(),
+            'sha': wb.sha,
+            'deploy_batch_id': wb.deploy_batch.id if wb.deploy_batch and isinstance(wb.deploy_batch, Batch) else None,
+            'deploy_state': wb.deploy_state,
+            'repo': wb.branch.repo.short_str(),
+            'failure_information': failure_information,
+        }
+
+    wb_configs = [await wb_config(wb) for wb in watched_branches]
+    return json_response(wb_configs)
+
+
+@routes.post('/api/v1alpha/update')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def post_update(request: web.Request, _) -> web.Response:
+    log.info('developer triggered update')
+    db = request.app[AppKeys.DB]
+    batch_client = request.app[AppKeys.BATCH_CLIENT]
+    gh_client = request.app[AppKeys.GH_CLIENT]
+    frozen = request.app[AppKeys.FROZEN_MERGE_DEPLOY]
+
+    async def update_all():
+        for wb in watched_branches:
+            await wb.update(db, batch_client, gh_client, frozen)
+
+    request.app[AppKeys.TASK_MANAGER].ensure_future(update_all())
+    return web.Response(status=200)
+
+
+@routes.post('/api/v1alpha/dev_deploy_branch')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def dev_deploy_branch(request: web.Request, userdata: UserData) -> web.Response:
+    app = request.app
+    try:
+        params = await json_request(request)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        message = 'could not read body as JSON'
+        log.info('dev deploy failed: ' + message, exc_info=True)
+        raise web.HTTPBadRequest(text=message) from e
+
+    try:
+        branch = FQBranch.from_short_str(params['branch'])
+        steps = params['steps']
+        excluded_steps = params['excluded_steps']
+        extra_config = params.get('extra_config', {})
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        message = f'parameters are wrong; check the branch and steps syntax.\n\n{params}'
+        log.info('dev deploy failed: ' + message, exc_info=True)
+        raise web.HTTPBadRequest(text=message) from e
+
+    gh = app[AppKeys.GH_CLIENT]
+    request_string = f'/repos/{branch.repo.owner}/{branch.repo.name}/git/refs/heads/{branch.name}'
+
+    try:
+        branch_gh_json = await gh.getitem(request_string)
+        sha = branch_gh_json['object']['sha']
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        message = f'error finding {branch} at GitHub'
+        log.info('dev deploy failed: ' + message, exc_info=True)
+        raise web.HTTPBadRequest(text=message) from e
+
+    unwatched_branch = UnwatchedBranch(branch, sha, userdata, app[AppKeys.DEVELOPERS], extra_config=extra_config)
+
+    batch_client = app[AppKeys.BATCH_CLIENT]
+
+    try:
+        batch_id = await unwatched_branch.deploy(app[AppKeys.DB], batch_client, steps, excluded_steps=excluded_steps)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # pylint: disable=broad-except
+        message = traceback.format_exc()
+        raise web.HTTPBadRequest(text=f'starting the deploy failed due to\n{message}') from e
+    return json_response({'sha': sha, 'batch_id': batch_id})
+
+
+@routes.post('/api/v1alpha/batch_callback')
+async def batch_callback(request: web.Request):
+    await asyncio.shield(batch_callback_handler(request))
+    return web.Response(status=200)
+
+
+@routes.post('/freeze_merge_deploy')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI)
+async def freeze_deploys(request: web.Request, _) -> NoReturn:
+    app = request.app
+    db = app[AppKeys.DB]
+    session = await aiohttp_session.get_session(request)
+
+    if app[AppKeys.FROZEN_MERGE_DEPLOY]:
+        set_message(session, 'CI is already frozen.', 'info')
+        raise web.HTTPFound(deploy_config.external_url('ci', '/'))
+
+    await db.execute_update("""
+UPDATE globals SET frozen_merge_deploy = 1;
+""")
+
+    app[AppKeys.FROZEN_MERGE_DEPLOY] = True
+
+    set_message(session, 'Froze all merges and deploys.', 'info')
+
+    raise web.HTTPFound(deploy_config.external_url('ci', '/'))
+
+
+@routes.post('/unfreeze_merge_deploy')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI)
+async def unfreeze_deploys(request: web.Request, _) -> NoReturn:
+    app = request.app
+    db = app[AppKeys.DB]
+    session = await aiohttp_session.get_session(request)
+
+    if not app[AppKeys.FROZEN_MERGE_DEPLOY]:
+        set_message(session, 'CI is already unfrozen.', 'info')
+        raise web.HTTPFound(deploy_config.external_url('ci', '/'))
+
+    await db.execute_update("""
+UPDATE globals SET frozen_merge_deploy = 0;
+""")
+
+    app[AppKeys.FROZEN_MERGE_DEPLOY] = False
+
+    set_message(session, 'Unfroze all merges and deploys.', 'info')
+
+    raise web.HTTPFound(deploy_config.external_url('ci', '/'))
+
+
+async def _fetch_active_namespaces(db: Database, namespace: Optional[str] = None) -> list:
+    where = 'WHERE active_namespaces.namespace = %s' if namespace is not None else ''
+    args = (namespace,) if namespace is not None else ()
+    namespaces = [
+        r
+        async for r in db.execute_and_fetchall(
+            f"""
+SELECT active_namespaces.*, JSON_OBJECTAGG(service, rate_limit_rps) as services
+FROM active_namespaces
+LEFT JOIN deployed_services
+ON active_namespaces.namespace = deployed_services.namespace
+{where}
+GROUP BY active_namespaces.namespace""",
+            args,
+        )
+    ]
+    for ns in namespaces:
+        ns['services'] = json.loads(ns['services'] or '{}') or {}
+    return namespaces
+
+
+@routes.get('/namespaces')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+async def get_active_namespaces(request: web.Request, userdata: UserData) -> web.Response:
+    namespaces = await _fetch_active_namespaces(request.app[AppKeys.DB])
+    return await render_template('ci', request, userdata, 'namespaces.html', {'namespaces': namespaces})
+
+
+@routes.post('/namespaces/{namespace}/services/add')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI)
+async def add_namespaced_service(request: web.Request, _) -> NoReturn:
+    db = request.app[AppKeys.DB]
+    post = await request.post()
+    service = post['service']
+    namespace = request.match_info['namespace']
+
+    record = await db.select_and_fetchone(
+        """
+SELECT 1 FROM deployed_services
+WHERE namespace = %s AND service = %s
+""",
+        (namespace, service),
+    )
+
+    if record:
+        session = await aiohttp_session.get_session(request)
+        set_message(session, 'Service already registered', 'info')
+    else:
+        await db.execute_insertone(
+            'INSERT INTO deployed_services (`namespace`, `service`) VALUES (%s, %s)',
+            (namespace, service),
+        )
+
+    raise web.HTTPFound(deploy_config.external_url('ci', '/namespaces'))
+
+
+@routes.post('/namespaces/{namespace}/services/{service}/edit')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI)
+async def update_namespaced_service(request: web.Request, _) -> NoReturn:
+    db = request.app[AppKeys.DB]
+    service = request.match_info['service']
+    namespace = request.match_info['namespace']
+    post = await request.post()
+    rate_limit = post['rate_limit'] or None
+
+    await db.execute_update(
+        """UPDATE deployed_services SET rate_limit_rps = %s WHERE namespace = %s AND service = %s""",
+        (rate_limit, namespace, service),
+    )
+
+    session = await aiohttp_session.get_session(request)
+    set_message(session, f'Set {service} in {namespace} rate limit to {rate_limit}.', 'info')
+    raise web.HTTPFound(deploy_config.external_url('ci', '/namespaces'))
+
+
+@routes.post('/namespaces/add')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI)
+async def add_namespace(request: web.Request, _) -> NoReturn:
+    db = request.app[AppKeys.DB]
+    post = await request.post()
+    namespace = post['namespace']
+
+    record = await db.execute_and_fetchone(
+        'SELECT 1 FROM active_namespaces where namespace = %s',
+        (namespace,),
+    )
+
+    if record:
+        session = await aiohttp_session.get_session(request)
+        set_message(session, 'Namespace already registered', 'info')
+    else:
+        await db.execute_insertone(
+            'INSERT INTO active_namespaces (`namespace`) VALUES (%s)',
+            (namespace,),
+        )
+
+    raise web.HTTPFound(deploy_config.external_url('ci', '/namespaces'))
+
+
+@routes.get('/envoy-config/{proxy}')
+@web_security_headers
+@auth.authenticated_users_with_permission(SystemPermission.READ_DEPLOYED_SYSTEM_STATE, redirect=False)
+async def get_envoy_configs(request: web.Request, _) -> web.Response:
+    proxy = request.match_info['proxy']
+    if proxy not in ('gateway', 'internal-gateway'):
+        raise web.HTTPBadRequest(text=f'Proxy must be either gateway or internal-gateway, found: {proxy}')
+    db = request.app[AppKeys.DB]
+    cds, rds = await generate_envoy_configs(db, proxy)
+    return json_response({'cds': cds, 'rds': rds})
+
+
+@routes.get('/flaky_tests')
+@web_security_headers_inline_styles
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+async def get_flaky_tests(request: web.Request, userdata: UserData) -> web.Response:
+    return await render_template('ci', request, userdata, 'flaky_tests.html', {'use_tailwind': True})
+
+
+@routes.get('/api/v1alpha/retried_tests')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_retried_tests(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+
+    after = request.rel_url.query.get('after')
+    cursor = request.rel_url.query.get('cursor')
+    try:
+        limit = min(int(request.rel_url.query.get('limit', 500)), 500)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text='limit must be an integer') from exc
+    if limit <= 0:
+        raise web.HTTPBadRequest(text='limit must be a positive integer')
+
+    conditions = []
+    args: list = []
+
+    if after is not None:
+        try:
+            after_dt = isoparse(after)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(
+                text=f'invalid value for after: {after!r} (expected ISO 8601 timestamp with timezone, e.g. 2026-02-24T00:00:00Z)'
+            ) from exc
+        if after_dt.tzinfo is None:
+            raise web.HTTPBadRequest(
+                text=f'invalid value for after: {after!r} (must include timezone info, e.g. 2026-02-24T00:00:00Z)'
+            )
+        after_utc = after_dt.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        conditions.append('retried_at >= %s')
+        args.append(after_utc)
+    else:
+        conditions.append('retried_at >= NOW() - INTERVAL 14 DAY')
+
+    if cursor is not None:
+        try:
+            conditions.append('id < %s')
+            args.append(int(cursor))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text='cursor must be an integer') from exc
+
+    where = 'WHERE ' + ' AND '.join(conditions)
+
+    rows = [
+        row
+        async for row in db.execute_and_fetchall(
+            f"""
+SELECT id, batch_id, job_id, job_name, state, exit_code, pr_number,
+       target_branch, source_branch, source_sha, retried_by, retried_at
+FROM retried_tests
+{where}
+ORDER BY id DESC
+LIMIT %s
+""",
+            [*args, limit + 1],
+        )
+    ]
+
+    has_more = len(rows) > limit
+    if has_more:
+        rows = rows[:limit]
+
+    return json_response({
+        'rows': [
+            {
+                'id': r['id'],
+                'batch_id': r['batch_id'],
+                'job_id': r['job_id'],
+                'job_name': r['job_name'],
+                'state': r['state'],
+                'exit_code': r['exit_code'],
+                'pr_number': r['pr_number'],
+                'target_branch': r['target_branch'],
+                'source_branch': r['source_branch'],
+                'source_sha': r['source_sha'],
+                'retried_by': r['retried_by'],
+                'retried_at': r['retried_at'].replace(tzinfo=timezone.utc).isoformat(),
+            }
+            for r in rows
+        ],
+        'cursor': rows[-1]['id'] if has_more else None,
+        'has_more': has_more,
+    })
+
+
+def _pr_config_json(cfg: PRConfig) -> dict:
+    return {
+        **cfg,
+        'assignees': list(cfg['assignees']),
+        'reviewers': list(cfg['reviewers']),
+        'labels': list(cfg['labels']),
+    }
+
+
+def _pr_flat_json(cfg: PRConfig, wb: WatchedBranchConfig) -> dict:
+    return {
+        'number': cfg['number'],
+        'title': cfg['title'],
+        'wb_index': wb['index'],
+        'wb_name': wb['branch'],
+        'build_state': cfg['build_state'],
+        'out_of_date': cfg['out_of_date'],
+        'gh_statuses': cfg['gh_statuses'],
+        'labels': list(cfg['labels']),
+        'source_branch_name': cfg['source_branch_name'],
+        'review_state': cfg['review_state'],
+        'author': cfg['author'],
+    }
+
+
+def _wb_config_json(cfg: Dict[str, Any]) -> dict:
+    return {
+        **cfg,
+        'prs': [_pr_config_json(pr) for pr in cfg['prs']],
+        'gh_status_names': list(cfg['gh_status_names']),
+    }
+
+
+@routes.get('/api/v1alpha/watched_branches')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_watched_branches(request: web.Request, _) -> web.Response:
+    result = [
+        {
+            'branch': wb.branch.name,
+            'branch_fqn': wb.branch.short_str(),
+            'repo': wb.branch.repo.short_str(),
+            'sha': wb.sha,
+            'deploy_state': wb.deploy_state,
+            'deploy_batch_id': wb.deploy_batch.id if wb.deploy_batch and isinstance(wb.deploy_batch, Batch) else None,
+            'n_prs': len(wb.prs) if wb.prs else 0,
+            'merge_candidate': wb.merge_candidate.short_str() if wb.merge_candidate else None,
+        }
+        for wb in watched_branches
+    ]
+    return json_response({'branches': result, 'frozen': request.app[AppKeys.FROZEN_MERGE_DEPLOY]})
+
+
+@routes.get('/api/v1alpha/watched_branches/{branch}/prs')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_watched_branch_prs(request: web.Request, _) -> web.Response:
+    wb = _wb_by_branch(request.match_info['branch'])
+    prs = [_pr_config_json(await pr_config(request.app, pr)) for pr in (wb.prs or {}).values()]
+    return json_response(prs)
+
+
+@routes.get('/api/v1alpha/watched_branches/{branch}/prs/{number}')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_watched_branch_pr(request: web.Request, _) -> web.Response:
+    wb = _wb_by_branch(request.match_info['branch'])
+    try:
+        pr_number = int(request.match_info['number'])
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text='PR number must be an integer') from exc
+
+    if wb.prs and pr_number in wb.prs:
+        pr = wb.prs[pr_number]
+        result = _pr_config_json(await pr_config(request.app, pr))
+        result.update(await _active_pr_json(wb, pr))
+        return json_response(result)
+
+    try:
+        gh_pr = await request.app[AppKeys.GH_CLIENT].getitem(f'/repos/{wb.branch.repo.short_str()}/pulls/{pr_number}')
+        return json_response({
+            'number': gh_pr['number'],
+            'title': gh_pr['title'],
+            'labels': [label['name'] for label in gh_pr.get('labels', [])],
+            'merged': gh_pr['merged'],
+            'merge_commit_sha': gh_pr.get('merge_commit_sha') if gh_pr['merged'] else None,
+        })
+    except gidgethub.HTTPException as e:
+        if e.status_code == 404:
+            raise web.HTTPNotFound()
+        log.exception('GitHub API error fetching PR %s', pr_number)
+        raise web.HTTPBadGateway(text='GitHub API error')
+    except ClientError as exc:
+        log.exception('GitHub API network error fetching PR %s', pr_number)
+        raise web.HTTPBadGateway(text='GitHub API unreachable') from exc
+
+
+@routes.get('/api/v1alpha/namespaces')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_namespaces(request: web.Request, _) -> web.Response:
+    namespaces = await _fetch_active_namespaces(request.app[AppKeys.DB])
+    return json_response(namespaces)
+
+
+def _lookup_developer(username: str, userdata: UserData) -> User:
+    if username == 'me':
+        username = userdata['username']
+    user = next((u for u in AUTHORIZED_USERS if u.hail_username == username), None)
+    if user is None:
+        raise web.HTTPNotFound(text='No such dev-authorized user. Check AUTHORIZED_USERS in constants.py.')
+    return user
+
+
+@routes.get('/api/v1alpha/developers')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developers(_request: web.Request, _: UserData) -> web.Response:
+    return json_response([{'hail_username': u.hail_username, 'gh_username': u.gh_username} for u in AUTHORIZED_USERS])
+
+
+@routes.get('/api/v1alpha/developers/{username}')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developer(request: web.Request, userdata: UserData) -> web.Response:
+    user = _lookup_developer(request.match_info['username'], userdata)
+    return json_response({'hail_username': user.hail_username, 'gh_username': user.gh_username})
+
+
+@routes.get('/api/v1alpha/developers/{username}/prs')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developer_prs(request: web.Request, userdata: UserData) -> web.Response:
+    user = _lookup_developer(request.match_info['username'], userdata)
+    wbs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+    open_prs = [_pr_flat_json(pr, wb) for wb in wbs for pr in wb['prs'] if is_pr_author(user.gh_username, pr)]
+    reviewer_prs = [_pr_flat_json(pr, wb) for wb in wbs for pr in wb['prs'] if is_pr_reviewer(user.gh_username, pr)]
+    action_required_prs = [
+        _pr_flat_json(pr, wb) for wb in wbs for pr in wb['prs'] if pr_requires_action(user.gh_username, pr)
+    ]
+    return json_response({'open': open_prs, 'reviewer': reviewer_prs, 'action_required': action_required_prs})
+
+
+@routes.get('/api/v1alpha/developers/{username}/prs/open')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developer_prs_open(request: web.Request, userdata: UserData) -> web.Response:
+    user = _lookup_developer(request.match_info['username'], userdata)
+    wbs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+    return json_response([
+        _pr_flat_json(pr, wb) for wb in wbs for pr in wb['prs'] if is_pr_author(user.gh_username, pr)
+    ])
+
+
+@routes.get('/api/v1alpha/developers/{username}/prs/reviewer')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developer_prs_reviewer(request: web.Request, userdata: UserData) -> web.Response:
+    user = _lookup_developer(request.match_info['username'], userdata)
+    wbs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+    return json_response([
+        _pr_flat_json(pr, wb) for wb in wbs for pr in wb['prs'] if is_pr_reviewer(user.gh_username, pr)
+    ])
+
+
+@routes.get('/api/v1alpha/developers/{username}/prs/action_required')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developer_prs_action_required(request: web.Request, userdata: UserData) -> web.Response:
+    user = _lookup_developer(request.match_info['username'], userdata)
+    wbs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+    return json_response([
+        _pr_flat_json(pr, wb) for wb in wbs for pr in wb['prs'] if pr_requires_action(user.gh_username, pr)
+    ])
+
+
+@routes.get('/api/v1alpha/developers/{username}/dev_deploys')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_developer_dev_deploys(request: web.Request, userdata: UserData) -> web.Response:
+    user = _lookup_developer(request.match_info['username'], userdata)
+    batch_client = request.app[AppKeys.BATCH_CLIENT]
+    dev_deploys_iter = batch_client.list_batches(f'user={user.hail_username} dev_deploy=1', limit=10)
+    dev_deploys = sorted([b async for b in dev_deploys_iter], key=lambda b: b.id, reverse=True)
+    return json_response([await b.last_known_status() for b in dev_deploys])
+
+
+@routes.get('/api/v1alpha/authorized_shas')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_authorized_shas(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    rows = [r['sha'] async for r in db.execute_and_fetchall('SELECT sha FROM authorized_shas ORDER BY sha')]
+    return json_response(rows)
+
+
+@routes.get('/api/v1alpha/teams')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_teams(_request: web.Request, _) -> web.Response:
+    result: Dict[str, list] = {team: [] for team in TEAMS}
+    for user in AUTHORIZED_USERS:
+        for team in user.teams:
+            if team in result:
+                result[team].append({'gh_username': user.gh_username, 'hail_username': user.hail_username})
+    return json_response(result)
+
+
+@routes.post('/api/v1alpha/freeze')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_freeze(request: web.Request, _) -> web.Response:
+    app = request.app
+    if app[AppKeys.FROZEN_MERGE_DEPLOY]:
+        raise web.HTTPConflict(text='CI is already frozen.')
+    await app[AppKeys.DB].execute_update('UPDATE globals SET frozen_merge_deploy = 1;')
+    app[AppKeys.FROZEN_MERGE_DEPLOY] = True
+    return json_response({'frozen': True})
+
+
+@routes.post('/api/v1alpha/unfreeze')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_unfreeze(request: web.Request, _) -> web.Response:
+    app = request.app
+    if not app[AppKeys.FROZEN_MERGE_DEPLOY]:
+        raise web.HTTPConflict(text='CI is already unfrozen.')
+    await app[AppKeys.DB].execute_update('UPDATE globals SET frozen_merge_deploy = 0;')
+    app[AppKeys.FROZEN_MERGE_DEPLOY] = False
+    return json_response({'frozen': False})
+
+
+@routes.post('/api/v1alpha/watched_branches/{branch}/prs/{number}/retry')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_retry_pr(request: web.Request, userdata: UserData) -> web.Response:
+    wb = _wb_by_branch(request.match_info['branch'])
+    try:
+        pr_number = int(request.match_info['number'])
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text='PR number must be an integer') from exc
+    if not wb.prs or pr_number not in wb.prs:
+        raise web.HTTPNotFound()
+    pr = wb.prs[pr_number]
+    params = {}
+    if request.content_type == 'application/json' and request.content_length:
+        params = await json_request(request)
+    tactical = params.get('tactical', False)
+    if not isinstance(tactical, bool):
+        raise web.HTTPBadRequest(text="'tactical' must be a JSON boolean")
+    error = await asyncio.shield(_retry_pr_core(wb, pr, request.app, userdata['username'], tactical=tactical))
+    if error:
+        raise web.HTTPBadRequest(text=error)
+    return web.Response(status=200)
+
+
+@routes.post('/api/v1alpha/authorize_sha')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_authorize_sha(request: web.Request, _) -> web.Response:
+    params = await json_request(request)
+    if not isinstance(params, dict):
+        raise web.HTTPBadRequest(text='Request body must be a JSON object')
+    sha = str(params.get('sha', '')).strip()
+    if not sha:
+        raise web.HTTPBadRequest(text='sha is required')
+    await request.app[AppKeys.DB].execute_insertone('INSERT INTO authorized_shas (sha) VALUES (%s);', sha)
+    log.info(f'authorized sha: {sha}')
+    return web.Response(status=201)
+
+
+@routes.get('/api/v1alpha/namespaces/{namespace}')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_get_namespace(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    namespaces = await _fetch_active_namespaces(db, namespace=namespace)
+    if not namespaces:
+        raise web.HTTPNotFound()
+    return json_response(namespaces[0])
+
+
+@routes.put('/api/v1alpha/namespaces/{namespace}')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_put_namespace(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    existing = await db.execute_and_fetchone('SELECT 1 FROM active_namespaces WHERE namespace = %s', (namespace,))
+    if existing:
+        return json_response({'namespace': namespace})
+    await db.execute_insertone('INSERT INTO active_namespaces (`namespace`) VALUES (%s)', (namespace,))
+    return web.Response(status=201)
+
+
+@routes.delete('/api/v1alpha/namespaces/{namespace}')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_delete_namespace(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    await remove_namespace_from_db(db, namespace)
+    return web.Response(status=204)
+
+
+@routes.get('/api/v1alpha/namespaces/{namespace}/services/{service}')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_get_namespace_service(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    service = request.match_info['service']
+    record = await db.select_and_fetchone(
+        'SELECT * FROM deployed_services WHERE namespace = %s AND service = %s', (namespace, service)
+    )
+    if not record:
+        raise web.HTTPNotFound()
+    return json_response(dict(record))
+
+
+@routes.put('/api/v1alpha/namespaces/{namespace}/services/{service}')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_put_namespace_service(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    service = request.match_info['service']
+    existing = await db.select_and_fetchone(
+        'SELECT 1 FROM deployed_services WHERE namespace = %s AND service = %s', (namespace, service)
+    )
+    if existing:
+        return json_response({'namespace': namespace, 'service': service})
+    await db.execute_insertone(
+        'INSERT INTO deployed_services (`namespace`, `service`) VALUES (%s, %s)', (namespace, service)
+    )
+    return web.Response(status=201)
+
+
+@routes.patch('/api/v1alpha/namespaces/{namespace}/services/{service}')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_update_namespace_service(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    service = request.match_info['service']
+    params = await json_request(request)
+    if not isinstance(params, dict):
+        raise web.HTTPBadRequest(text='Request body must be a JSON object')
+    rate_limit_rps = params.get('rate_limit_rps')
+    await db.execute_update(
+        'UPDATE deployed_services SET rate_limit_rps = %s WHERE namespace = %s AND service = %s',
+        (rate_limit_rps, namespace, service),
+    )
+    return web.Response(status=200)
+
+
+@routes.delete('/api/v1alpha/namespaces/{namespace}/services/{service}')
+@auth.authenticated_users_with_permission(SystemPermission.MANAGE_CI, redirect=False)
+async def api_delete_namespace_service(request: web.Request, _) -> web.Response:
+    db = request.app[AppKeys.DB]
+    namespace = request.match_info['namespace']
+    service = request.match_info['service']
+    await db.execute_update('DELETE FROM deployed_services WHERE namespace = %s AND service = %s', (namespace, service))
+    return web.Response(status=204)
+
+
+async def cleanup_expired_namespaces(db: Database):
+    assert DEFAULT_NAMESPACE == 'default'
+    expired_namespaces = [
+        record['namespace']
+        async for record in db.execute_and_fetchall(
+            'SELECT namespace FROM active_namespaces WHERE expiration_time < UTC_TIMESTAMP()'
+        )
+    ]
+    for namespace in expired_namespaces:
+        assert namespace != 'default'
+        log.info(f'Cleaning up expired namespace: {namespace}')
+        await remove_namespace_from_db(db, namespace)
+
+
+async def update_envoy_configs(db: Database, k8s_client):
+    assert DEFAULT_NAMESPACE == 'default'
+    api_response = await k8s_client.list_namespace()
+    live_namespaces = list(ns.metadata.name for ns in api_response.items)
+
+    for proxy in ('gateway', 'internal-gateway'):
+        cds, rds = await generate_envoy_configs(db, proxy, live_namespaces)
+        configmap_name = f'{proxy}-xds-config'
+        configmap = await k8s_client.read_namespaced_config_map(
+            name=configmap_name,
+            namespace=DEFAULT_NAMESPACE,
+        )
+        configmap.data['cds.yaml'] = yaml.dump(cds)
+        configmap.data['rds.yaml'] = yaml.dump(rds)
+        await k8s_client.patch_namespaced_config_map(
+            name=configmap_name,
+            namespace=DEFAULT_NAMESPACE,
+            body=configmap,
+        )
+
+
+async def generate_envoy_configs(db: Database, proxy: str, namespaces: Optional[List[str]] = None) -> Tuple[dict, dict]:
+    if namespaces is None:
+        namespace_filter = ''
+    else:
+        namespace_filter = "WHERE active_namespaces.namespace IN (" + ",".join('%s' for _ in namespaces) + ")"
+
+    services_per_namespace: Dict[str, List[Service]] = defaultdict(list)
+    async for r in db.execute_and_fetchall(
+        f"""
+SELECT active_namespaces.namespace, service, rate_limit_rps
+FROM active_namespaces
+LEFT JOIN deployed_services
+ON active_namespaces.namespace = deployed_services.namespace
+{namespace_filter}
+""",
+        namespaces,
+    ):
+        services_per_namespace[r['namespace']].append(Service(r['service'], r['rate_limit_rps']))
+
+    assert DEFAULT_NAMESPACE in services_per_namespace
+    default_services = services_per_namespace.pop(DEFAULT_NAMESPACE)
+    assert set(['batch', 'auth', 'batch-driver', 'ci']).issubset(set(s.name for s in default_services)), (
+        default_services
+    )
+
+    cds_config = create_cds_response(default_services, services_per_namespace, proxy)
+    rds_config = create_rds_response(default_services, services_per_namespace, proxy, domain=DOMAIN)
+    return cds_config, rds_config
+
+
+async def update_loop(app: web.Application):
+    wb: Optional[WatchedBranch] = None
+    while True:
+        try:
+            for wb in watched_branches:
+                log.info(f'updating {wb.branch.short_str()}')
+                await wb.update(
+                    app[AppKeys.DB], app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
+                )
+        except concurrent.futures.CancelledError:
+            raise
+        except Exception:  # pylint: disable=broad-except
+            if wb:
+                log.exception(f'{wb.branch.short_str()} update failed due to exception')
+        await asyncio.sleep(300)
+
+
+class AppKeys(CommonAiohttpAppKeys):
+    DB = web.AppKey('db', Database)
+    GH_CLIENT = web.AppKey('github_client', gh_aiohttp.GitHubAPI)
+    BATCH_CLIENT = web.AppKey('batch_client', BatchClient)
+    FROZEN_MERGE_DEPLOY = web.AppKey('frozen_merge_deploy', bool)
+    TASK_MANAGER = web.AppKey('task_manager', aiotools.BackgroundTaskManager)
+    DEVELOPERS = web.AppKey('developers', List[UserData])
+    EXIT_STACK = web.AppKey('exit_stack', AsyncExitStack)
+
+
+async def on_startup(app: web.Application):
+    exit_stack = AsyncExitStack()
+    app[AppKeys.EXIT_STACK] = exit_stack
+
+    # 60s timeout: bulk GitHub GraphQL PR status fetches can take 10-30s.
+    client_session = httpx.client_session(timeout=60)
+    exit_stack.push_async_callback(client_session.close)
+
+    app[AppKeys.CLIENT_SESSION] = client_session
+    app[AppKeys.GH_CLIENT] = gh_aiohttp.GitHubAPI(client_session.client_session, 'ci', oauth_token=oauth_token)
+    app[AppKeys.BATCH_CLIENT] = await BatchClient.create('ci')
+    exit_stack.push_async_callback(app[AppKeys.BATCH_CLIENT].close)
+
+    app[AppKeys.DB] = Database()
+    await app[AppKeys.DB].async_init()
+    exit_stack.push_async_callback(app[AppKeys.DB].async_close)
+
+    row = await app[AppKeys.DB].select_and_fetchone("""
+SELECT frozen_merge_deploy FROM globals;
+""")
+
+    app[AppKeys.FROZEN_MERGE_DEPLOY] = row['frozen_merge_deploy']
+    app[AppKeys.TASK_MANAGER] = aiotools.BackgroundTaskManager()
+    exit_stack.callback(app[AppKeys.TASK_MANAGER].shutdown)
+
+    if DEFAULT_NAMESPACE == 'default':
+        kubernetes_asyncio.config.load_incluster_config()
+        k8s_client = kubernetes_asyncio.client.CoreV1Api()
+        app[AppKeys.TASK_MANAGER].ensure_future(
+            periodically_call(10, update_envoy_configs, app[AppKeys.DB], k8s_client)
+        )
+        app[AppKeys.TASK_MANAGER].ensure_future(periodically_call(10, cleanup_expired_namespaces, app[AppKeys.DB]))
+
+    async with hail_credentials() as creds:
+        headers = await creds.auth_headers()
+    users = await retry_transient_errors(
+        client_session.get_read_json,
+        deploy_config.url('auth', '/api/v1alpha/users'),
+        headers=headers,
+    )
+    app[AppKeys.DEVELOPERS] = [
+        u for u in users if u['system_permissions'].get(SystemPermission.MANAGE_CI, False) and u['state'] == 'active'
+    ]
+
+    global watched_branches
+    watched_branches = [
+        WatchedBranch(index, FQBranch.from_short_str(bss), deployable, mergeable, app[AppKeys.DEVELOPERS])
+        for (index, [bss, deployable, mergeable]) in enumerate(
+            json.loads(os.environ.get('HAIL_WATCHED_BRANCHES', '[]'))
+        )
+    ]
+
+    app[AppKeys.TASK_MANAGER].ensure_future(update_loop(app))
+
+
+async def on_cleanup(app: web.Application):
+    await app[AppKeys.EXIT_STACK].aclose()
+
+
+def run():
+    uvloopx.install()
+
+    install_profiler_if_requested('ci')
+
+    app = web.Application(
+        middlewares=[
+            check_csrf_token,
+            monitor_endpoints_middleware,
+        ]
+    )
+    setup_aiohttp_jinja2(app, 'ci')
+    setup_aiohttp_session(app)
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+
+    setup_common_static_routes(routes)
+    routes.static('/ci/static/compiled-js', f'{CI_ROOT}/static/compiled-js')
+    app.add_routes(routes)
+    app.router.add_get("/metrics", server_stats)
+
+    web.run_app(
+        deploy_config.prefix_application(app, 'ci'),
+        host='0.0.0.0',
+        port=5000,
+        access_log_class=AccessLogger,
+        ssl_context=deploy_config.server_ssl_context(),
+    )

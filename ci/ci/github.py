@@ -1,0 +1,1334 @@
+import asyncio
+import concurrent.futures
+import datetime
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import time
+from shlex import quote as shq
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Union
+
+import aiohttp
+import aiohttp.client_exceptions
+import gidgethub
+import prometheus_client as pc  # type: ignore
+import zulip
+from gidgethub import aiohttp as gh_aiohttp
+
+from gear import Database, UserData
+from hailtop.batch_client.aioclient import Batch, BatchClient
+from hailtop.config import get_deploy_config
+from hailtop.utils import RETRY_FUNCTION_SCRIPT, check_shell, check_shell_output
+
+from .build import BuildConfiguration, Code
+from .build_selection import compute_requested_steps
+from .constants import AUTHORIZED_USERS, COMPILER_TEAM, GITHUB_CLONE_URL, GITHUB_STATUS_CONTEXT, SERVICES_TEAM
+from .environment import CLOUD, DEPLOY_STEPS, REGION
+from .globals import is_test_deployment
+from .utils import GithubStatus, add_deployed_services, github_status
+
+repos_lock = asyncio.Lock()
+
+log = logging.getLogger('ci')
+
+deploy_config = get_deploy_config()
+
+CALLBACK_URL = deploy_config.url('ci', '/api/v1alpha/batch_callback')
+
+zulip_client: Optional[zulip.Client] = None
+if os.path.exists("/zulip-config/.zuliprc"):
+    zulip_client = zulip.Client(config_file="/zulip-config/.zuliprc")
+
+TRACKED_PRS = pc.Gauge('ci_tracked_prs', 'PRs currently being monitored by CI', ['build_state', 'review_state'])
+WATCHED_BRANCH_UPDATE_LATENCY = pc.Gauge(
+    'ci_watched_branch_update_latency_seconds',
+    'Duration of the most recent WatchedBranch update cycle',
+)
+
+MAX_CONCURRENT_PR_BATCHES = 3
+
+
+def select_random_teammate(team):
+    return random.choice([user for user in AUTHORIZED_USERS if team in user.teams])
+
+
+async def sha_already_alerted(db: Database, sha: str) -> bool:
+    record = await db.select_and_fetchone(
+        """
+SELECT sha
+FROM alerted_failed_shas
+WHERE sha = %s
+""",
+        (sha,),
+    )
+    return record is not None
+
+
+async def send_zulip_deploy_failure_message(message: str, db: Database, sha: Optional[str]):
+    if zulip_client is None:
+        log.info('Zulip integration is not enabled. No config file found')
+        return
+
+    if sha is not None:
+        alerted = await sha_already_alerted(db, sha)
+        if alerted:
+            log.info(f'Already alerted failure to Zulip for sha {sha}')
+            return
+
+    request = {
+        'type': 'stream',
+        'to': 'team',
+        'topic': 'CI Deploy Failure',
+        'content': message,
+    }
+    result = zulip_client.send_message(request)
+    log.info(result)
+
+    if sha is not None:
+        await db.execute_insertone(
+            """
+INSERT INTO alerted_failed_shas (sha) VALUES (%s)
+""",
+            (sha,),
+        )
+
+
+class Repo:
+    def __init__(self, owner, name):
+        assert isinstance(owner, str)
+        assert isinstance(name, str)
+        self.owner = owner
+        self.name = name
+        self.url = f'{GITHUB_CLONE_URL}{owner}/{name}.git'
+
+    def __eq__(self, other):
+        return self.owner == other.owner and self.name == other.name
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash((self.owner, self.name))
+
+    def __str__(self):
+        return json.dumps(self.to_dict())
+
+    @staticmethod
+    def from_short_str(s):
+        pieces = s.split("/")
+        assert len(pieces) == 2, f'{pieces} {s}'
+        return Repo(pieces[0], pieces[1])
+
+    def short_str(self):
+        return f'{self.owner}/{self.name}'
+
+    @staticmethod
+    def from_json(d):
+        assert isinstance(d, dict), f'{type(d)} {d}'
+        assert 'owner' in d, d
+        assert 'name' in d, d
+        return Repo(d['owner'], d['name'])
+
+    def to_dict(self):
+        return {'owner': self.owner, 'name': self.name}
+
+    @staticmethod
+    def from_gh_json(d):
+        assert isinstance(d, dict), f'{type(d)} {d}'
+        assert 'owner' in d, d
+        assert 'login' in d['owner'], d
+        assert 'name' in d, d
+        return Repo(d['owner']['login'], d['name'])
+
+
+class FQBranch:
+    def __init__(self, repo, name):
+        assert isinstance(repo, Repo)
+        assert isinstance(name, str)
+        self.repo = repo
+        self.name = name
+
+    def __eq__(self, other):
+        return self.repo == other.repo and self.name == other.name
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash((self.repo, self.name))
+
+    def __str__(self):
+        return json.dumps(self.to_dict())
+
+    @staticmethod
+    def from_short_str(s):
+        pieces = s.split(":")
+        assert len(pieces) == 2, f'{pieces} {s}'
+        return FQBranch(Repo.from_short_str(pieces[0]), pieces[1])
+
+    def short_str(self) -> str:
+        return f'{self.repo.short_str()}:{self.name}'
+
+    @staticmethod
+    def from_gh_json(d):
+        assert isinstance(d, dict), f'{type(d)} {d}'
+        assert 'repo' in d, d
+        assert 'ref' in d, d
+        return FQBranch(Repo.from_gh_json(d['repo']), d['ref'])
+
+    @staticmethod
+    def from_json(d):
+        assert isinstance(d, dict), f'{type(d)} {d}'
+        assert 'repo' in d, d
+        assert 'name' in d, d
+        return FQBranch(Repo.from_json(d['repo']), d['name'])
+
+    def to_dict(self):
+        return {'repo': self.repo.to_dict(), 'name': self.name}
+
+
+# record the context for a merge failure
+class MergeFailureBatch:
+    def __init__(self, exception: BaseException, attributes: Dict[str, str]):
+        self.exception = exception
+        self.attributes = attributes
+
+
+ASSIGN_SERVICES = '#assign services'
+ASSIGN_COMPILER = '#assign compiler'
+
+HIGH_PRIORITY = 'prio:high'
+STACKED_PR = 'stacked PR'
+WIP = 'WIP'
+DO_NOT_TEST = 'do-not-test'
+RERUN_ALL_TESTS = 'rerun all tests'
+
+DO_NOT_MERGE = {STACKED_PR, WIP}
+
+
+def clone_or_fetch_script(repo):
+    return f"""
+{RETRY_FUNCTION_SCRIPT}
+
+function clone() {{
+    rm -rf ./{{*,.*}}
+    git clone {shq(repo)} ./
+}}
+
+if [ ! -d .git ]; then
+  time retry clone
+
+  git config user.email ci@hail.is
+  git config user.name ci
+else
+  git reset --hard
+  time retry git fetch -q origin
+fi
+"""
+
+
+class PR(Code):
+    def __init__(
+        self,
+        number,
+        title,
+        body,
+        source_branch,
+        source_sha,
+        target_branch,
+        author,
+        assignees,
+        reviewers,
+        labels,
+        developers,
+    ):
+        self.number: int = number
+        self.title: str = title
+        self.body: str = body
+        self.source_branch: FQBranch = source_branch
+        self.source_sha: str = source_sha
+        self.target_branch: 'WatchedBranch' = target_branch
+        self.author: str = author
+        self.assignees: Set[str] = assignees
+        self.reviewers: Set[str] = reviewers
+        self.labels: Set[str] = labels
+
+        # pending, changes_requested, approve
+        self.review_state: Optional[str] = None
+
+        self.sha: Optional[str] = None
+        self.batch: Union[Batch, MergeFailureBatch, None] = None
+        self.source_sha_failed: Optional[bool] = None
+
+        # 'error', 'success', 'failure', None
+        self.build_state: Optional[str] = None
+
+        self.pending_build_reason: str = 'unknown'
+        self.tactical: bool = False
+
+        self.intended_github_status: GithubStatus = self.github_status_from_build_state()
+        self.last_known_github_status: Dict[str, GithubStatus] = {}
+
+        # don't need to set github_changed because we are refreshing github
+        self.target_branch.batch_changed = True
+        self.target_branch.state_changed = True
+
+        self.developers = developers
+
+    def set_build_state(self, build_state):
+        if build_state != self.build_state:
+            log.info(f'{self.short_str()}: build state changing: {self.build_state} => {build_state}')
+            self.decrement_pr_metric()
+            self.build_state = build_state
+            self.increment_pr_metric()
+
+            intended_github_status = self.github_status_from_build_state()
+            if intended_github_status != self.intended_github_status:
+                self.intended_github_status = intended_github_status
+                self.target_branch.state_changed = True
+
+    def set_review_state(self, review_state):
+        self.decrement_pr_metric()
+        self.review_state = review_state
+        self.increment_pr_metric()
+
+    def decrement_pr_metric(self):
+        TRACKED_PRS.labels(build_state=self.build_state, review_state=self.review_state).dec()
+
+    def increment_pr_metric(self):
+        TRACKED_PRS.labels(build_state=self.build_state, review_state=self.review_state).inc()
+
+    async def authorized(self, db: Database):
+        if self.author in {user.gh_username for user in AUTHORIZED_USERS}:
+            return True
+
+        row = await db.execute_and_fetchone('SELECT * from authorized_shas WHERE sha = %s;', self.source_sha)
+        return row is not None
+
+    def build_succeeding_on_all_platforms(self):
+        return all(gh_status == GithubStatus.SUCCESS for gh_status in self.last_known_github_status.values())
+
+    def build_failed_on_at_least_one_platform(self):
+        return any(gh_status == GithubStatus.FAILURE for gh_status in self.last_known_github_status.values())
+
+    def testable(self):
+        return DO_NOT_TEST not in self.labels
+
+    def merge_priority(self):
+        # passed > unknown > failed
+        if self.build_succeeding_on_all_platforms():
+            source_sha_failed_prio = 2
+        elif self.build_failed_on_at_least_one_platform():
+            source_sha_failed_prio = 0
+        else:
+            source_sha_failed_prio = 1
+
+        return (
+            HIGH_PRIORITY in self.labels,
+            all(label not in DO_NOT_MERGE for label in self.labels),
+            source_sha_failed_prio,
+            # oldest first
+            -self.number,
+        )
+
+    def short_str(self):
+        return f'pr-{self.number}'
+
+    def update_from_gh_json(self, gh_json):
+        assert self.number == gh_json['number']
+        self.title = gh_json['title']
+        self.body = gh_json['body']
+        self.author = gh_json['user']['login']
+        self.assignees = {user['login'] for user in gh_json['assignees']}
+        self.reviewers = {user['login'] for user in gh_json['requested_reviewers']}
+
+        new_labels = {label['name'] for label in gh_json['labels']}
+        if new_labels != self.labels:
+            self.labels = new_labels
+            self.target_branch.state_changed = True
+
+        head = gh_json['head']
+        new_source_sha = head['sha']
+        if self.source_sha != new_source_sha:
+            log.info(f'{self.short_str()} source sha changed: {self.source_sha} => {new_source_sha}')
+            self.source_sha = new_source_sha
+            self.sha = None
+            self.batch = None
+            self.source_sha_failed = None
+            self.set_build_state(None)
+            self.pending_build_reason = f'new commit {new_source_sha[:8]}'
+            self.target_branch.batch_changed = True
+            self.target_branch.state_changed = True
+
+        self.source_branch = FQBranch.from_gh_json(head)
+
+    @staticmethod
+    def from_gh_json(gh_json, target_branch):
+        head = gh_json['head']
+        pr = PR(
+            gh_json['number'],
+            gh_json['title'],
+            gh_json['body'],
+            FQBranch.from_gh_json(head),
+            head['sha'],
+            target_branch,
+            gh_json['user']['login'],
+            {user['login'] for user in gh_json['assignees']},
+            {user['login'] for user in gh_json['requested_reviewers']},
+            {label['name'] for label in gh_json['labels']},
+            target_branch.developers,
+        )
+        pr.increment_pr_metric()
+        return pr
+
+    def repo_dir(self):
+        return self.target_branch.repo_dir()
+
+    def config(self):
+        assert self.sha is not None
+        source_repo = self.source_branch.repo
+        target_repo = self.target_branch.branch.repo
+        return {
+            'checkout_script': self.checkout_script(),
+            'developers': self.developers,
+            'number': self.number,
+            'source_repo': source_repo.short_str(),
+            'source_repo_url': source_repo.url,
+            'source_sha': self.source_sha,
+            'target_repo': target_repo.short_str(),
+            'target_repo_url': target_repo.url,
+            'target_sha': self.target_branch.sha,
+            'sha': self.sha,
+        }
+
+    def github_status_from_build_state(self) -> GithubStatus:
+        if self.build_state in ('failure', 'error'):
+            return GithubStatus.FAILURE
+        if self.build_state == 'success' and self.batch:
+            return GithubStatus.SUCCESS
+        return GithubStatus.PENDING
+
+    async def post_github_status(self, gh_client, gh_status: GithubStatus):
+        assert self.source_sha is not None
+
+        log.info(f'{self.short_str()}: notify github state: {gh_status}')
+        target_url = deploy_config.external_url('ci', f'/watched_branches/{self.target_branch.index}/pr/{self.number}')
+        data = {
+            'state': gh_status.value,
+            'target_url': target_url,
+            # FIXME improve
+            'description': gh_status.value,
+            'context': GITHUB_STATUS_CONTEXT,
+        }
+        try:
+            await gh_client.post(
+                f'/repos/{self.target_branch.branch.repo.short_str()}/statuses/{self.source_sha}', data=data
+            )
+        except (gidgethub.HTTPException, TypeError) as e:
+            log.exception(
+                f'{self.short_str()}: notify github of build state failed due to exception: {f"/repos/{self.target_branch.branch.repo.short_str()}/statuses/{self.source_sha}"} / {data} / {e}'
+            )
+        except aiohttp.client_exceptions.ClientResponseError:
+            log.exception(f'{self.short_str()}: Unexpected exception in post to github: {data}')
+
+    async def assign_gh_reviewer_if_requested(self, gh_client):
+        if len(self.assignees) == 0 and len(self.reviewers) == 0 and self.body is not None:
+            assignees = set()
+            if ASSIGN_SERVICES in self.body:
+                assignees.add(select_random_teammate(SERVICES_TEAM).gh_username)
+            if ASSIGN_COMPILER in self.body:
+                assignees.add(select_random_teammate(COMPILER_TEAM).gh_username)
+            if not assignees:
+                return
+            data = {'assignees': list(assignees)}
+            log.info(f'{self.short_str()}: assigning reviewers: {data}')
+            try:
+                await gh_client.post(
+                    f'/repos/{self.target_branch.branch.repo.short_str()}/issues/{self.number}/assignees', data=data
+                )
+            except gidgethub.HTTPException:
+                log.exception(f'{self.short_str()}: post assignees to github failed due to exception: {data}')
+            except aiohttp.client_exceptions.ClientResponseError:
+                log.exception(f'{self.short_str()}: Unexpected exception in post to github: {data}')
+
+    def _apply_github_data(self, review_decision: str, check_nodes: List[Dict[str, Any]]):
+        if review_decision == 'APPROVED':
+            review_state = 'approved'
+        elif review_decision == 'CHANGES_REQUESTED':
+            review_state = 'changes_requested'
+        elif review_decision == 'REVIEW_REQUIRED':
+            review_state = 'pending'
+        elif review_decision == "API_NONE":
+            # This probably means the repo has no "required reviews" configuration. But CI shouldn't merge without
+            # at least one approval, so we'll treat this as "pending":
+            review_state = 'pending'
+        else:
+            # Should be impossible, per https://docs.github.com/en/graphql/reference/enums#pullrequestreviewdecision
+            log.error(f'{self.short_str()}: unexpected review decision from github: {review_decision}')
+            review_state = 'pending'
+
+        if review_state != self.review_state:
+            log.info(f'{self.short_str()}: review state changing from {self.review_state} => {review_state}')
+            self.set_review_state(review_state)
+            self.target_branch.state_changed = True
+
+        last_known_github_status = {}
+        for check in check_nodes:
+            if check["isRequired"]:
+                if (typename := check["__typename"]) == "StatusContext":
+                    last_known_github_status[check["context"]] = github_status(check["state"])
+                elif typename == "CheckRun":
+                    last_known_github_status[check["name"]] = github_status(check["conclusion"])
+                else:
+                    raise ValueError(f"Unexpected statusCheckRollup type: {typename}")
+        if last_known_github_status != self.last_known_github_status:
+            log.info(
+                f'{self.short_str()}: new github statuses: {self.last_known_github_status} => {last_known_github_status}'
+            )
+            self.last_known_github_status = last_known_github_status
+            self.target_branch.state_changed = True
+
+    async def _start_build(self, db: Database, batch_client: BatchClient):
+        assert await self.authorized(db)
+
+        reason = self.pending_build_reason
+        self.pending_build_reason = 'unknown'
+
+        # clear current batch
+        self.batch = None
+        self.set_build_state(None)
+
+        batch = None
+        try:
+            log.info(f'merging for {self.number}')
+            repo_dir = self.repo_dir()
+            await check_shell(f"""
+set -ex
+mkdir -p {shq(repo_dir)}
+(cd {shq(repo_dir)}; {self.checkout_script()})
+""")
+
+            sha_out, _ = await check_shell_output(f'git -C {shq(repo_dir)} rev-parse HEAD')
+            self.sha = sha_out.decode('utf-8').strip()
+
+            assert self.target_branch.sha is not None
+            diff_out, _ = await check_shell_output(
+                f'git -C {shq(repo_dir)} diff --name-only {shq(self.target_branch.sha)}...HEAD'
+            )
+            changed_files = [f for f in diff_out.decode('utf-8').strip().split('\n') if f]
+            log.info(f'PR #{self.number} changed files ({len(changed_files)}): {changed_files}')
+
+            with open(f'{repo_dir}/build.yaml', 'r', encoding='utf-8') as f:
+                build_yaml = f.read()
+            # None means run everything; a list (possibly empty) means run only those steps + label-forced.
+            if RERUN_ALL_TESTS in self.labels or 'build.yaml' in changed_files:
+                log.info(f'PR #{self.number} running full test suite (rerun all tests label or build.yaml changed)')
+                requested_step_names: Optional[List[str]] = None
+            else:
+                requested_steps_set = compute_requested_steps(build_yaml, changed_files, scope='test', cloud=CLOUD)
+                log.info(f'PR #{self.number} selected steps ({len(requested_steps_set)})')
+                requested_step_names = list(requested_steps_set)
+
+            tactical = self.tactical
+            tactical_skipped: Dict[str, int] = {}
+            if tactical and requested_step_names is not None:
+                succeeded_steps: Dict[str, int] = {}
+                requested_steps_set = set(requested_step_names)
+                async for b in batch_client.list_batches(
+                    f'test=1 pr={self.number} source_sha={self.source_sha} target_sha={self.target_branch.sha} user:ci',
+                    limit=50,
+                ):
+                    step_states: Dict[str, List[str]] = {}
+                    async for job in b.jobs():
+                        if job['name']:
+                            name = job['name']
+                            if name in requested_steps_set:
+                                step_name = name
+                            else:
+                                stripped = re.sub(r'_\d+$', '', name)
+                                if stripped not in requested_steps_set:
+                                    continue
+                                step_name = stripped
+                            step_states.setdefault(step_name, []).append(job['state'])
+                    # list_batches is newest-first; overwriting on each older batch means we
+                    # end up pointing to the oldest batch where every shard of the step passed.
+                    for step_name, states in step_states.items():
+                        if all(s == 'Success' for s in states):
+                            succeeded_steps[step_name] = b.id
+                    if succeeded_steps.keys() >= requested_steps_set:
+                        break
+                tactical_skipped = {s: succeeded_steps[s] for s in requested_step_names if s in succeeded_steps}
+                requested_step_names = [s for s in requested_step_names if s not in succeeded_steps]
+                log.info(
+                    f'PR #{self.number} tactical retry: skipping {len(tactical_skipped)} already-succeeded steps: {list(tactical_skipped)}'
+                )
+
+            config = BuildConfiguration(
+                self,
+                build_yaml,
+                scope='test',
+                requested_step_names=requested_step_names,
+                pr_labels=frozenset(self.labels),
+            )
+            namespace: Optional[str] = config.namespace()
+            services: List[str] = config.deployed_services()
+            with open(f'{repo_dir}/ci/test/resources/build.yaml', 'r', encoding='utf-8') as f:
+                test_services = BuildConfiguration(self, f.read(), scope='test').deployed_services()
+            services.extend(test_services)
+
+            # namespace is None when no service deploy steps are selected (e.g. hail-only PRs).
+            if namespace is not None:
+                tomorrow = datetime.datetime.utcnow() + datetime.timedelta(days=1)
+                await add_deployed_services(db, namespace, services, tomorrow)
+
+            log.info(f'creating test batch for {self.number}')
+            batch = batch_client.create_batch(
+                attributes={
+                    'token': secrets.token_hex(16),
+                    'test': '1',
+                    'source_branch': self.source_branch.short_str(),
+                    'target_branch': self.target_branch.branch.short_str(),
+                    'pr': str(self.number),
+                    'namespace': namespace or 'N/A',
+                    'source_sha': self.source_sha,
+                    'target_sha': self.target_branch.sha,
+                    'name': f'PR test #{self.number}: {self.source_branch.name} @ {self.source_sha[:8]} -> {self.target_branch.branch.name} @ {(self.target_branch.sha or "unknown")[:8]}',
+                    'batch_type': 'ci/test/pr',
+                    'reason': reason,
+                },
+                callback=CALLBACK_URL,
+            )
+            if tactical_skipped:
+                # A step removed from requested_step_names may still run if it's a transitive
+                # dependency of another step that is still required. Only show steps that are
+                # genuinely absent from the batch.
+                actually_running = {step.name for step in config.steps}
+                tactical_skipped = {s: bid for s, bid in tactical_skipped.items() if s not in actually_running}
+            if tactical_skipped:
+                skipped_log_lines = ['Skipped (already succeeded with matching source and target SHA):']
+                skipped_log_lines += [
+                    f'  * {step}: {deploy_config.external_url("batch", f"/batches/{batch_id}")}'
+                    for step, batch_id in sorted(tactical_skipped.items())
+                ]
+                shell_script = '\n'.join(f'echo {shq(line)}' for line in skipped_log_lines)
+                batch.create_job(
+                    'ubuntu:24.04',
+                    command=['/bin/sh', '-c', shell_script],
+                    attributes={'name': 'Tactical Retry Skipped Test Log'},
+                    always_run=True,
+                    regions=[REGION],
+                )
+            config.build(batch, self, scope='test')
+            await batch.submit()
+            self.tactical = False
+            self.batch = batch
+        except concurrent.futures.CancelledError:
+            raise
+        except Exception as e:  # pylint: disable=broad-except
+            # FIXME save merge failure output for UI
+            assert self.target_branch.sha is not None
+            self.batch = MergeFailureBatch(
+                e,
+                attributes={
+                    'test': '1',
+                    'target_branch': self.target_branch.branch.short_str(),
+                    'pr': str(self.number),
+                    'source_sha': self.source_sha,
+                    'target_sha': self.target_branch.sha,
+                },
+            )
+            self.set_build_state('error')
+            self.source_sha_failed = True
+            self.target_branch.state_changed = True
+        finally:
+            if batch and not self.batch:
+                log.info(f'cancelling partial test batch {batch.id}')
+                await batch.cancel()
+
+    @staticmethod
+    async def is_invalidated_batch(batch, db: Database):
+        assert batch is not None
+        row = await db.execute_and_fetchone('SELECT * from invalidated_batches WHERE batch_id = %s;', batch.id)
+        return row is not None
+
+    async def _update_batch(self, batch_client, db: Database):
+        # Finds the current build batch for this source: the most recent non-cancelled,
+        # non-invalidated batch. Batches are returned newest-first, and any invalidated
+        # batch implies that anything older than it is excluded automatically.
+        # In general, no current build batch is a signal that a new build should be started.
+
+        batches = batch_client.list_batches(
+            f'test=1 target_branch={self.target_branch.branch.short_str()} source_sha={self.source_sha} user:ci'
+        )
+
+        current_build_batch = None
+        current_build_batch_status = None
+        async for b in batches:
+            if await self.is_invalidated_batch(b, db):
+                break
+            try:
+                s = await b.status()
+            except Exception:
+                log.exception(f'failed to get the status for batch {b.id}')
+                raise
+            if s['state'] != 'cancelled':
+                current_build_batch = b
+                current_build_batch_status = s
+                break
+        self.batch = current_build_batch
+        self.source_sha_failed = None
+
+        if current_build_batch_status is None:
+            self.set_build_state(None)
+        elif current_build_batch_status['complete']:
+            if current_build_batch_status['state'] == 'success':
+                self.set_build_state('success')
+                self.source_sha_failed = False
+            else:
+                self.set_build_state('failure')
+                self.source_sha_failed = True
+            self.target_branch.state_changed = True
+
+    async def _determine_build_reason(self, batch_client, db: Database) -> str:
+        most_recent = None
+        async for b in batch_client.list_batches(
+            f'test=1 pr={self.number} target_branch={self.target_branch.branch.short_str()} user:ci',
+            limit=1,
+        ):
+            most_recent = b
+        if most_recent is None:
+            return 'initial build'
+        most_recent_status = await most_recent.last_known_status()
+        prior_source_sha = most_recent_status.get('attributes', {}).get('source_sha')
+        if prior_source_sha and prior_source_sha != self.source_sha:
+            return f'new commit {self.source_sha[:8]}'
+        if await self.is_invalidated_batch(most_recent, db):
+            return 'old batch invalidated'
+        return 'unknown'
+
+    async def _heal(self, batch_client, db: Database, on_deck, gh):
+        # can't merge target if we don't know what it is
+        if self.target_branch.sha is None:
+            return
+
+        if self.source_sha:
+            last_posted_status = self.last_known_github_status.get(GITHUB_STATUS_CONTEXT)
+            if self.intended_github_status != last_posted_status:
+                log.info(f'Intended github status for {self.short_str()} is: {self.intended_github_status}')
+                log.info(f'Last known github status for {self.short_str()} is: {last_posted_status}')
+                await self.post_github_status(gh, self.intended_github_status)
+                self.last_known_github_status[GITHUB_STATUS_CONTEXT] = self.intended_github_status
+
+        if not await self.authorized(db):
+            return
+
+        if not self.testable():
+            return
+
+        if not self.batch or (on_deck and self.batch.attributes['target_sha'] != self.target_branch.sha):
+            if self.batch:
+                old_target = self.batch.attributes['target_sha']
+                self.pending_build_reason = f'target sha updated {old_target[:8]} -> {self.target_branch.sha[:8]}'
+            elif self.pending_build_reason == 'unknown':
+                self.pending_build_reason = await self._determine_build_reason(batch_client, db)
+            if on_deck or self.target_branch.n_running_batches < MAX_CONCURRENT_PR_BATCHES:
+                self.target_branch.n_running_batches += 1
+                async with repos_lock:
+                    await self._start_build(db, batch_client)
+
+    def is_up_to_date(self):
+        return self.batch is not None and self.target_branch.sha == self.batch.attributes['target_sha']
+
+    def is_mergeable(self) -> bool:
+        if self.last_known_github_status.get(GITHUB_STATUS_CONTEXT) == GithubStatus.SUCCESS:
+            assert self.build_state == 'success', (
+                self.last_known_github_status[GITHUB_STATUS_CONTEXT],
+                self.build_state,
+            )
+        return (
+            self.review_state == 'approved'
+            and len(self.last_known_github_status) > 0
+            and all(status == GithubStatus.SUCCESS for status in self.last_known_github_status.values())
+            and self.is_up_to_date()
+            and all(label not in DO_NOT_MERGE for label in self.labels)
+        )
+
+    async def merge(self, gh):
+        try:
+            await gh.put(
+                f'/repos/{self.target_branch.branch.repo.short_str()}/pulls/{self.number}/merge',
+                data={'merge_method': 'squash', 'sha': self.source_sha},
+            )
+            return True
+        except (gidgethub.HTTPException, aiohttp.client_exceptions.ClientResponseError):
+            log.info(f'merge {self.target_branch.branch.short_str()} {self.number} failed', exc_info=True)
+        return False
+
+    def checkout_script(self):
+        assert self.target_branch.sha
+        return f"""
+{clone_or_fetch_script(self.target_branch.branch.repo.url)}
+
+git remote add {shq(self.source_branch.repo.short_str())} {shq(self.source_branch.repo.url)} || true
+
+time retry git fetch -q {shq(self.source_branch.repo.short_str())}
+git checkout {shq(self.target_branch.sha)}
+git merge {shq(self.source_sha)} -m 'merge PR'
+"""
+
+
+class _GitHubGraphQL(Protocol):
+    async def post(self, url: str, *, data: Any) -> Any: ...
+
+
+_GITHUB_GRAPHQL_PR_CHUNK_SIZE = 100
+
+
+async def _fetch_pr_github_data(
+    gh: _GitHubGraphQL,
+    owner: str,
+    repo_name: str,
+    pr_numbers: List[int],
+) -> Dict[int, tuple]:
+    """Fetch review decisions and status check rollup for all PRs, batched in chunks.
+
+    Uses GraphQL aliases (pr_N: pullRequest(number: N) {{ ... }}) to reduce round-trips.
+    Chunks requests to avoid GitHub query complexity timeouts (~2s per 20-PR chunk vs ~6s for 56).
+    Paginates if any PR has more than 20 check contexts, which is not expected in practice.
+
+    Returns dict mapping pr_number -> (review_decision: str, check_nodes: List[dict]).
+    review_decision is the raw GraphQL PullRequestReviewDecision value, or "API_NONE" when null.
+    """
+    accumulated_nodes: Dict[int, List[Dict[str, Any]]] = {n: [] for n in pr_numbers}
+    review_decisions: Dict[int, Optional[str]] = {n: None for n in pr_numbers}
+
+    chunks = [
+        pr_numbers[i : i + _GITHUB_GRAPHQL_PR_CHUNK_SIZE]
+        for i in range(0, len(pr_numbers), _GITHUB_GRAPHQL_PR_CHUNK_SIZE)
+    ]
+    for chunk in chunks:
+        # remaining maps pr_number -> cursor (None = first page)
+        remaining: Dict[int, Optional[str]] = {n: None for n in chunk}
+
+        while remaining:
+
+            def build_query(remaining: Dict[int, Optional[str]]) -> str:
+                aliases = []
+                for pr_number, cursor in remaining.items():
+                    cursor_arg = f', after: "{cursor}"' if cursor is not None else ''
+                    aliases.append(f"""
+                        pr_{pr_number}: pullRequest(number: {pr_number}) {{
+                          reviewDecision
+                          commits(last: 1) {{
+                            nodes {{
+                              commit {{
+                                statusCheckRollup {{
+                                  contexts(first: 20{cursor_arg}) {{
+                                    nodes {{
+                                      __typename
+                                      ... on CheckRun {{
+                                        name
+                                        conclusion
+                                        isRequired(pullRequestNumber: {pr_number})
+                                      }}
+                                      ... on StatusContext {{
+                                        context
+                                        state
+                                        isRequired(pullRequestNumber: {pr_number})
+                                      }}
+                                    }}
+                                    pageInfo {{
+                                      endCursor
+                                      hasNextPage
+                                    }}
+                                  }}
+                                }}
+                              }}
+                            }}
+                          }}
+                        }}
+                    """)
+                return f'query {{ repository(owner: "{owner}", name: "{repo_name}") {{ {"".join(aliases)} }} }}'
+
+            repo_data = (await gh.post("/graphql", data={"query": build_query(remaining)}))["data"]["repository"]
+
+            next_remaining: Dict[int, Optional[str]] = {}
+            for pr_number in list(remaining.keys()):
+                pr_data = repo_data[f"pr_{pr_number}"]
+                if review_decisions[pr_number] is None:
+                    raw = pr_data["reviewDecision"]
+                    review_decisions[pr_number] = raw if raw is not None else "API_NONE"
+                rollup = pr_data["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+                if rollup is not None:
+                    accumulated_nodes[pr_number].extend(rollup["contexts"]["nodes"])
+                    if rollup["contexts"]["pageInfo"]["hasNextPage"]:
+                        next_remaining[pr_number] = rollup["contexts"]["pageInfo"]["endCursor"]
+
+            if next_remaining:
+                log.warning(f'_fetch_pr_github_data: pagination required for PRs {list(next_remaining.keys())}')
+            remaining = next_remaining
+
+    return {n: (review_decisions[n] or "API_NONE", accumulated_nodes[n]) for n in pr_numbers}
+
+
+class WatchedBranch(Code):
+    def __init__(
+        self,
+        index: int,
+        branch: FQBranch,
+        deployable: bool,
+        mergeable: bool,
+        developers: List[UserData],
+    ):
+        self.index = index
+        self.branch = branch
+        self.deployable = deployable
+        self.mergeable = mergeable
+        self.developers = developers
+
+        self.prs: Dict[int, PR] = {}
+        self.sha: Optional[str] = None
+
+        self.deploy_batch: Union[Batch, MergeFailureBatch, None] = None
+        # success, failure, pending
+        self._deploy_state: Optional[str] = None
+
+        self.updating: bool = False
+        self.github_changed: bool = True
+        self.batch_changed: bool = True
+        self.state_changed: bool = True
+
+        self.n_running_batches: int = 0
+
+        self.merge_candidate: Optional[PR] = None
+
+    def prs_in_merge_priority_order(self) -> Iterable[PR]:
+        return sorted(self.prs.values(), key=lambda pr: pr.merge_priority(), reverse=True)
+
+    @property
+    def deploy_state(self):
+        return self._deploy_state
+
+    @deploy_state.setter
+    def deploy_state(self, new_state):
+        self._deploy_state = new_state
+
+    def short_str(self):
+        return f'br-{self.branch.repo.owner}-{self.branch.repo.name}-{self.branch.name}'
+
+    def repo_dir(self):
+        return f'repos/{self.branch.repo.short_str()}'
+
+    def config(self):
+        assert self.sha is not None
+        return {
+            'checkout_script': self.checkout_script(),
+            'branch': self.branch.name,
+            'repo': self.branch.repo.short_str(),
+            'repo_url': self.branch.repo.url,
+            'sha': self.sha,
+            'developers': self.developers,
+        }
+
+    async def notify_github_changed(
+        self, db: Database, batch_client: BatchClient, gh: gh_aiohttp.GitHubAPI, frozen: bool
+    ):
+        self.github_changed = True
+        await self._update(db, batch_client, gh, frozen)
+
+    async def notify_batch_changed(
+        self, db: Database, batch_client: BatchClient, gh: gh_aiohttp.GitHubAPI, frozen: bool
+    ):
+        self.batch_changed = True
+        await self._update(db, batch_client, gh, frozen)
+
+    async def update(self, db: Database, batch_client: BatchClient, gh: gh_aiohttp.GitHubAPI, frozen: bool):
+        # update everything
+        self.github_changed = True
+        self.batch_changed = True
+        self.state_changed = True
+        await self._update(db, batch_client, gh, frozen)
+
+    async def _update(self, db: Database, batch_client: BatchClient, gh: gh_aiohttp.GitHubAPI, frozen: bool):
+        if self.updating:
+            log.info(f'already updating {self.short_str()}')
+            return
+
+        t_update_start = time.monotonic()
+        try:
+            log.info(f'start update {self.short_str()}')
+            self.updating = True
+
+            while self.github_changed or self.batch_changed or self.state_changed:
+                if self.github_changed:
+                    self.github_changed = False
+                    await self._update_github(gh)
+
+                if self.batch_changed:
+                    self.batch_changed = False
+                    await self._update_batch(batch_client, db)
+
+                if self.state_changed:
+                    self.state_changed = False
+                    await self._heal(db, batch_client, gh, frozen)
+                    if (self.deploy_batch is None or self.deploy_state is not None) and not frozen and self.mergeable:
+                        await self.try_to_merge(gh)
+        finally:
+            t_total = time.monotonic() - t_update_start
+            WATCHED_BRANCH_UPDATE_LATENCY.set(t_total)
+            log.info(f'update done {self.short_str()} in {t_total:.1f}s')
+            self.updating = False
+
+    async def try_to_merge(self, gh):
+        assert self.mergeable
+        for pr in self.prs_in_merge_priority_order():
+            if pr.is_mergeable():
+                if await pr.merge(gh):
+                    self.github_changed = True
+                    self.sha = None
+                    self.state_changed = True
+                    self.merge_candidate = None
+                    return
+
+    async def _update_github(self, gh):
+        log.info(f'update github {self.short_str()}')
+
+        repo_ss = self.branch.repo.short_str()
+
+        branch_gh_json = await gh.getitem(f'/repos/{repo_ss}/git/refs/heads/{self.branch.name}')
+        new_sha = branch_gh_json['object']['sha']
+        if new_sha != self.sha:
+            log.info(f'{self.branch.short_str()} sha changed: {self.sha} => {new_sha}')
+            self.sha = new_sha
+            self.state_changed = True
+
+        new_prs: Dict[int, PR] = {}
+        async for gh_json_pr in gh.getiter(f'/repos/{repo_ss}/pulls?state=open&base={self.branch.name}'):
+            number = gh_json_pr['number']
+            if number in self.prs:
+                pr = self.prs[number]
+                pr.update_from_gh_json(gh_json_pr)
+            else:
+                pr = PR.from_gh_json(gh_json_pr, self)
+                if self.prs:
+                    pr.pending_build_reason = 'initial build'
+            new_prs[number] = pr
+        for number, pr in self.prs.items():
+            if number not in new_prs:
+                pr.decrement_pr_metric()
+        self.prs = new_prs
+
+        for pr in new_prs.values():
+            await pr.assign_gh_reviewer_if_requested(gh)
+
+        if new_prs:
+            pr_github_data = await _fetch_pr_github_data(
+                gh, self.branch.repo.owner, self.branch.repo.name, list(new_prs.keys())
+            )
+
+            summary = []
+            for pr_number, (review_decision, check_nodes) in pr_github_data.items():
+                required_nodes = [c for c in check_nodes if c["isRequired"]]
+                required_statuses = [
+                    github_status(c["conclusion"] if c["__typename"] == "CheckRun" else c["state"])
+                    for c in required_nodes
+                ]
+                if any(s == GithubStatus.FAILURE for s in required_statuses):
+                    check_decision = 'failing'
+                elif required_statuses and all(s == GithubStatus.SUCCESS for s in required_statuses):
+                    check_decision = 'passing'
+                else:
+                    check_decision = 'pending'
+                summary.append((pr_number, review_decision, len(check_nodes), len(required_nodes), check_decision))
+            log.info(
+                f'update github {self.short_str()}: PR data fetched '
+                f'(pr_number, review_decision, total_checks, required_checks, check_decision): {summary}'
+            )
+
+            for pr in new_prs.values():
+                review_decision, check_nodes = pr_github_data[pr.number]
+                pr._apply_github_data(review_decision, check_nodes)
+
+    async def _update_deploy(self, batch_client, db: Database):
+        assert self.deployable
+
+        if self.deploy_state:
+            assert self.deploy_batch
+            return
+
+        if self.deploy_batch is None:
+            running_deploy_batches = batch_client.list_batches(
+                f'!complete deploy=1 target_branch={self.branch.short_str()} user:ci'
+            )
+            running_deploy_batches = [b async for b in running_deploy_batches]
+            if running_deploy_batches:
+                self.deploy_batch = max(running_deploy_batches, key=lambda b: b.id)
+            else:
+                deploy_batches = batch_client.list_batches(
+                    f'deploy=1 target_branch={self.branch.short_str()} sha={self.sha} user:ci'
+                )
+                deploy_batches = [b async for b in deploy_batches]
+                if deploy_batches:
+                    self.deploy_batch = max(deploy_batches, key=lambda b: b.id)
+
+        if self.deploy_batch:
+            assert isinstance(self.deploy_batch, Batch)
+            try:
+                status = await self.deploy_batch.status()
+            except aiohttp.client_exceptions.ClientResponseError as exc:
+                log.exception(
+                    f'Could not update deploy_batch status due to exception {exc}, setting deploy_batch to None'
+                )
+                self.deploy_batch = None
+                return
+            if status['complete']:
+                if status['state'] == 'success':
+                    self.deploy_state = 'success'
+                else:
+                    self.deploy_state = 'failure'
+
+                if not is_test_deployment and self.deploy_state == 'failure':
+                    url = deploy_config.external_url('batch', f'/batches/{self.deploy_batch.id}')
+                    deploy_failure_message = f"""
+state: {self.deploy_state}
+branch: {self.branch.short_str()}
+sha: {self.sha}
+url: {url}
+"""
+                    await send_zulip_deploy_failure_message(deploy_failure_message, db, self.sha)
+                self.state_changed = True
+
+    async def _heal_deploy(self, db: Database, batch_client: BatchClient, frozen: bool):
+        assert self.deployable
+
+        if not self.sha:
+            return
+
+        if not frozen and (
+            self.deploy_batch is None or (self.deploy_state and self.deploy_batch.attributes['sha'] != self.sha)
+        ):
+            async with repos_lock:
+                await self._start_deploy(db, batch_client)
+
+    async def _update_batch(self, batch_client: BatchClient, db: Database):
+        log.info(f'update batch {self.short_str()}')
+
+        if self.deployable:
+            await self._update_deploy(batch_client, db)
+
+        for pr in self.prs.values():
+            await pr._update_batch(batch_client, db)
+
+    async def _heal(self, db: Database, batch_client: BatchClient, gh: gh_aiohttp.GitHubAPI, frozen: bool):
+        log.info(f'heal {self.short_str()}')
+
+        if self.deployable:
+            await self._heal_deploy(db, batch_client, frozen)
+
+        merge_candidate = None
+        merge_candidate_pri = None
+        for pr in self.prs.values():
+            # merge candidate if up-to-date build passing, or
+            # pending but haven't failed
+            if pr.review_state == 'approved' and not pr.build_failed_on_at_least_one_platform():
+                pri = pr.merge_priority()
+                is_authorized = await pr.authorized(db)
+                if is_authorized and (
+                    not merge_candidate or (merge_candidate_pri is not None and pri > merge_candidate_pri)
+                ):
+                    merge_candidate = pr
+                    merge_candidate_pri = pri
+
+        self.merge_candidate = merge_candidate
+
+        if merge_candidate:
+            log.info(f'merge candidate {merge_candidate.number}')
+
+        self.n_running_batches = sum(1 for pr in self.prs.values() if pr.batch and not pr.build_state)
+
+        prs_by_prio = self.prs_in_merge_priority_order()
+
+        for pr in prs_by_prio:
+            await pr._heal(batch_client, db, pr == merge_candidate, gh)
+
+        # cancel orphan builds
+        running_batches = batch_client.list_batches(
+            f'!complete !open test=1 target_branch={self.branch.short_str()} user:ci'
+        )
+        seen_batch_ids = set(pr.batch.id for pr in self.prs.values() if pr.batch and isinstance(pr.batch, Batch))
+        async for batch in running_batches:
+            if batch.id not in seen_batch_ids:
+                attrs = batch.attributes
+                log.info(f'cancel batch {batch.id} for {attrs["pr"]} {attrs["source_sha"]} => {attrs["target_sha"]}')
+                await batch.cancel()
+
+    async def _start_deploy(self, db: Database, batch_client: BatchClient):
+        # not deploying
+        assert not self.deploy_batch or self.deploy_state
+
+        self.deploy_batch = None
+        self.deploy_state = None
+
+        deploy_batch = None
+        assert self.sha is not None
+        try:
+            repo_dir = self.repo_dir()
+            await check_shell(f"""
+mkdir -p {shq(repo_dir)}
+(cd {shq(repo_dir)}; {self.checkout_script()})
+""")
+            with open(f'{repo_dir}/build.yaml', 'r', encoding='utf-8') as f:
+                config = BuildConfiguration(self, f.read(), requested_step_names=DEPLOY_STEPS or None, scope='deploy')
+                namespace = config.namespace()
+                services = config.deployed_services()
+            with open(f'{repo_dir}/ci/test/resources/build.yaml', 'r', encoding='utf-8') as f:
+                test_services = BuildConfiguration(self, f.read(), scope='deploy').deployed_services()
+
+            services.extend(test_services)
+            assert namespace is not None
+            await add_deployed_services(db, namespace, services, None)
+
+            log.info(f'creating deploy batch for {self.branch.short_str()}')
+            deploy_batch = batch_client.create_batch(
+                attributes={
+                    'token': secrets.token_hex(16),
+                    'deploy': '1',
+                    'target_branch': self.branch.short_str(),
+                    'sha': self.sha,
+                    'name': f'Deploy {self.branch.name} @ {self.sha[:8]}',
+                    'batch_type': 'ci/deploy/prod',
+                },
+                callback=CALLBACK_URL,
+            )
+            try:
+                config.build(deploy_batch, self, scope='deploy')
+            except Exception as e:
+                deploy_failure_message = f"""
+branch: {self.branch.short_str()}
+sha: {self.sha}
+Deploy config failed to build with exception:
+```python
+{e}
+```
+"""
+                await send_zulip_deploy_failure_message(deploy_failure_message, db, self.sha)
+                raise
+            await deploy_batch.submit()
+            self.deploy_batch = deploy_batch
+        except concurrent.futures.CancelledError:
+            raise
+        except Exception as e:  # pylint: disable=broad-except
+            log.exception('could not start deploy')
+            self.deploy_batch = MergeFailureBatch(
+                e, attributes={'deploy': '1', 'target_branch': self.branch.short_str(), 'sha': self.sha}
+            )
+            self.deploy_state = 'checkout_failure'
+        finally:
+            if deploy_batch and not self.deploy_batch:
+                log.info(f'deleting partially deployed batch {deploy_batch.id}')
+                await deploy_batch.delete()
+
+    def checkout_script(self) -> str:
+        assert self.sha
+        return f"""
+{clone_or_fetch_script(self.branch.repo.url)}
+
+git checkout {shq(self.sha)}
+"""
+
+
+class UnwatchedBranch(Code):
+    def __init__(
+        self,
+        branch: FQBranch,
+        sha: str,
+        userdata: UserData,
+        developers: List[UserData],
+        *,
+        extra_config: Optional[Dict[str, Any]] = None,
+    ):
+        self.branch = branch
+        self.user: str = userdata['username']
+        self.namespace: str = userdata['namespace_name']
+        self.developers = developers
+        self.sha = sha
+        self.extra_config = extra_config
+
+        self.deploy_batch: Optional[Batch] = None
+
+    def short_str(self) -> str:
+        return f'br-{self.branch.repo.owner}-{self.branch.repo.name}-{self.branch.name}'
+
+    def repo_dir(self) -> str:
+        return f'repos/{self.branch.repo.short_str()}'
+
+    def config(self) -> Dict[str, str]:
+        config = {
+            'checkout_script': self.checkout_script(),
+            'branch': self.branch.name,
+            'repo': self.branch.repo.short_str(),
+            'repo_url': self.branch.repo.url,
+            'sha': self.sha,
+            'user': self.user,
+            'developers': self.developers,
+        }
+        if self.extra_config is not None:
+            config.update(self.extra_config)
+        return config
+
+    async def deploy(
+        self, db: Database, batch_client: BatchClient, steps: Sequence[str], excluded_steps: Sequence[str] = ()
+    ):
+        assert not self.deploy_batch
+
+        deploy_batch = None
+        try:
+            repo_dir = self.repo_dir()
+            await check_shell(f"""
+mkdir -p {shq(repo_dir)}
+(cd {shq(repo_dir)}; {self.checkout_script()})
+""")
+            log.info(f'User {self.user} requested these steps for dev deploy: {steps}')
+            with open(f'{repo_dir}/build.yaml', 'r', encoding='utf-8') as f:
+                config = BuildConfiguration(
+                    self, f.read(), scope='dev', requested_step_names=steps, excluded_step_names=excluded_steps
+                )
+                namespace = config.namespace()
+                services = config.deployed_services()
+            with open(f'{repo_dir}/ci/test/resources/build.yaml', 'r', encoding='utf-8') as f:
+                test_services = BuildConfiguration(self, f.read(), scope='dev').deployed_services()
+            if namespace is not None:
+                services.extend(test_services)
+                await add_deployed_services(db, namespace, services, None)
+
+            log.info(f'creating dev deploy batch for {self.branch.short_str()} and user {self.user}')
+
+            deploy_batch = batch_client.create_batch(
+                attributes={
+                    'token': secrets.token_hex(16),
+                    'target_branch': self.branch.short_str(),
+                    'sha': self.sha,
+                    'user': self.user,
+                    'dev_deploy': '1',
+                    'name': f'Dev deploy {self.branch.name} by {self.user} @ {self.sha[:8]}',
+                    'batch_type': 'hailctl/dev_deploy/deploy_batch',
+                }
+            )
+            config.build(deploy_batch, self, scope='dev')
+            await deploy_batch.submit()
+            self.deploy_batch = deploy_batch
+            return deploy_batch.id
+        finally:
+            if deploy_batch and not self.deploy_batch and isinstance(deploy_batch, Batch):
+                log.info(f'deleting partially created deploy batch {deploy_batch.id}')
+                await deploy_batch.delete()
+
+    def checkout_script(self) -> str:
+        return f"""
+{clone_or_fetch_script(self.branch.repo.url)}
+
+git checkout {shq(self.sha)}
+"""

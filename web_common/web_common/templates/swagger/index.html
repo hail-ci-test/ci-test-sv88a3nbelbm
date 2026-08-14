@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="csrf" value="{{ csrf_token }}" />
+    <meta name="base-path" value="{{ base_path }}" />
+    <title>Swagger UI</title>
+    <link rel="stylesheet" type="text/css" href="{{ base_path }}/{{ service }}/static/compiled-js/swagger.css" />
+  </head>
+  <body>
+    <div id="swagger-ui"></div>
+    <script type="module" src="{{ base_path }}/{{ service }}/static/compiled-js/swagger.js"></script>
+  </body>
+</html>
